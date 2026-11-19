@@ -1,4 +1,4 @@
-"""Remake from a video: the cuts ffmpeg finds, the beats they become, and the sequence draft."""
+"""Remake from a video: the cuts it finds, the beats they become, and the sequence draft."""
 
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ def test_a_flash_of_one_frame_is_not_a_shot(tmp_path: Path) -> None:
 
     video = _video(tmp_path / "ref.mp4", [2.0, 1 / FPS, 2.0, 1 / FPS])  # black, a white frame, navy, a yellow frame
     shots = remake.analyze(video)["shots"]
-    assert [(s["start"], s["end"]) for s in shots] == [(0.0, 2.0), (2.0, 4.083)]  # ffmpeg reports a flash once
+    assert [(s["start"], s["end"]) for s in shots] == [(0.0, 2.0), (2.0, 4.083)]  # a flash ends the shot before it
     d = remake.draft(video, shots, tmp_path / "work")
     r, g, b = Image.open(d["shots"][1]["image"]).convert("RGB").getpixel((10, 10))
     assert b > 80 and r < 40 and g < 40  # the second shot's still is its own picture (navy), not the white flash
@@ -85,8 +85,8 @@ def _frames(video: Path) -> int:
 
 
 def test_a_cut_between_two_dark_shots_is_found_and_fast_motion_is_not_one(tmp_path: Path) -> None:
-    """Two dark greys ffmpeg's scene score puts under 0.3 (a cut it missed in a real video), then a shot whose every
-    frame changes (noise): the frame-difference pass finds the first cut and takes no frame of the noise for one."""
+    """Two dark greys (a cut ffmpeg's scene score missed in a real video), then a shot whose every frame changes
+    (noise): the first cut is found and no frame of the noise is taken for one."""
     media._ensure_ffmpeg()
     dst = tmp_path / "dark.mp4"
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x202020:s=320x180:r=30:d=2",

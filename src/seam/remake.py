@@ -4,75 +4,52 @@ that re-create its structure in Seam. ffmpeg only: nothing renders and nothing l
 from __future__ import annotations
 
 import math
-import re
 import subprocess
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-
-from . import media
+from . import cuts, media
 
 MAX_SECONDS = 180.0
 MAX_BYTES = 200 * 1024 * 1024
 MAX_BEATS = 8  # a sequence holds 8 shots
 HOLD = (0.5, 10.0)  # an image next to a cut (engine.HOLD_SECONDS)
 CLIP = media.LONG_CLIP_SECONDS  # a clip between cuts
-SCENE = 0.3  # ffmpeg's scene score a cut exceeds
 SHORTEST = 0.2  # seconds: nothing shorter counts as a shot
 INTO = 0.1  # seconds into a beat its still is taken at
-_PTS = re.compile(r"pts_time:([0-9.]+)")
 
 
-def cut_times(video: Path, threshold: float = SCENE) -> list[float]:
-    """The time each new shot starts at (the first excluded): frames whose picture differs sharply from the one
-    before, by ffmpeg's scene score or by a jump in plain frame difference (`_jumps`). A dissolve or a fast pan may
-    be missed or over-split; the draft is for the user to correct."""
-    media._ensure_ffmpeg()
-    run = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", str(video), "-map", "0:v:0", "-an",
-                          "-vf", f"select='gt(scene,{threshold})',showinfo", "-f", "null", "-"],
-                         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
-    if run.returncode:
-        raise ValueError("not a readable video")
-    fps = media.probe(video).fps
-    found = sorted({float(t) for t in _PTS.findall(run.stderr) if float(t) > 0} | set(_jumps(video, fps)))
-    out: list[float] = []
-    for t in found:  # both ways find most cuts: keep one per cut
-        if not out or t - out[-1] > 1.5 / fps:
-            out.append(t)
-    return out
+def cut_times(video: Path, frames: cuts.Frames | None = None) -> list[float]:
+    """The time each new shot starts at (the first excluded), from one read of every frame (`cuts.find`: flashes
+    and camera moves left out). A dissolve or a slow transition is not a cut here; the draft is for the user to
+    correct."""
+    f = frames or cuts.read(video)
+    return [c.frame / f.fps for c in cuts.find(f.gray)[0]]
 
 
-JUMP = (18.0, 4.0)  # a cut: a mean gray change (0-255) at least this large, and this many times the one around it
-SMALL = (64, 36)  # the size frames are compared at
+VFR = ("this video has a variable frame rate; convert it to a constant rate first, for example: "
+       "ffmpeg -i in.mp4 -fps_mode cfr -r 30 -c:a copy out.mp4")
 
 
-def _jumps(video: Path, fps: float) -> list[float]:
-    """Cuts the scene score misses, such as one dark shot to another (it scores those under 0.3): a frame whose
-    change from the one before is large and far above the changes around it, so steady fast motion is not one."""
-    w, h = SMALL
-    run = subprocess.run(["ffmpeg", "-v", "error", "-i", str(video), "-map", "0:v:0", "-vf",
-                          f"scale={w}:{h},format=gray", "-f", "rawvideo", "-"], capture_output=True, check=False, timeout=600)
-    if run.returncode:
-        raise ValueError("not a readable video")
-    frames = np.frombuffer(run.stdout, np.uint8)[: len(run.stdout) // (w * h) * w * h].reshape(-1, w * h)
-    d = np.abs(np.diff(frames.astype(np.int16), axis=0)).mean(axis=1)  # d[i]: frame i to frame i + 1
-    big = []
-    for i in range(len(d)):
-        around = np.r_[d[max(i - 6, 0):i], d[i + 1:i + 7]]
-        if d[i] >= JUMP[0] and d[i] >= JUMP[1] * max(float(np.median(around)) if around.size else 0.0, 1.0):
-            big.append(i)
-    # a cut can be followed by a frame or two that still change a lot: keep the largest jump within 3 frames
-    return [(i + 1) / fps for i in big if all(d[j] < d[i] or (d[j] == d[i] and j > i) for j in big if 0 < abs(j - i) <= 3)]
-
-
-def analyze(video: Path) -> dict[str, Any]:
-    """`{source, shots}`: the video's size and length, and its shots in order as `{start, end}` seconds."""
+def analyze(video: Path, work: Path | None = None) -> dict[str, Any]:
+    """`{source, shots}`: the video's size and length, and its shots in order as `{start, end}` seconds with the
+    frames they cover (`start_frame` included, `end_frame` excluded). A variable-rate video is analysed as a
+    constant-rate copy made in `work` (then `video` names the copy and `notes` says so); without `work` it is
+    refused."""
     info = media.probe(video)
     if info.duration > MAX_SECONDS + 0.05:
         raise ValueError(f"a reference video is up to {MAX_SECONDS / 60:g} minutes (this one is {info.duration:.0f} s)")
+    frames = cuts.read(video, fps=info.fps)
+    if cuts.steady(frames.times, frames.fps) is False:
+        if work is None:
+            raise ValueError(VFR)
+        work.mkdir(parents=True, exist_ok=True)
+        copy = cuts.constant_copy(video, work / "constant.mp4", frames.times)
+        out = analyze(copy)
+        note = f"the video has a variable frame rate; it was read as a constant {out['source']['fps']:g} fps copy"
+        return {**out, "video": str(copy), "notes": [note, *out.get("notes", [])]}
     edges = [0.0]
-    for t in cut_times(video):
+    for t in cut_times(video, frames=frames):
         if info.duration - t < SHORTEST:
             break  # a flash at the very end stays with the last shot
         if t - edges[-1] >= SHORTEST:
@@ -80,9 +57,11 @@ def analyze(video: Path) -> dict[str, Any]:
         elif len(edges) > 1:
             edges[-1] = t  # a flash of a frame or two ends the shot before it: the next starts on its own picture
     edges.append(info.duration)
-    return {"source": {"duration": round(info.duration, 3), "fps": round(info.fps, 3), "width": info.width,
+    fps = frames.fps
+    return {"source": {"duration": round(info.duration, 3), "fps": round(fps, 3), "width": info.width,
                        "height": info.height, "has_audio": info.has_audio},
-            "shots": [{"start": round(a, 3), "end": round(b, 3)} for a, b in zip(edges, edges[1:])]}
+            "shots": [{"start": round(a, 3), "end": round(b, 3), "start_frame": round(a * fps),
+                       "end_frame": min(round(b * fps), len(frames.gray))} for a, b in zip(edges, edges[1:])]}
 
 
 def beats(shots: list[dict[str, float]], most: int = MAX_BEATS, longest: float | None = None) -> list[dict[str, float]]:
