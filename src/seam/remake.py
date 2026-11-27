@@ -40,13 +40,15 @@ def analyze(video: Path, work: Path | None = None) -> dict[str, Any]:
     if info.duration > MAX_SECONDS + 0.05:
         raise ValueError(f"a reference video is up to {MAX_SECONDS / 60:g} minutes (this one is {info.duration:.0f} s)")
     frames = cuts.read(video, fps=info.fps)
-    if cuts.steady(frames.times, frames.fps) is False:
+    rate = cuts.steady(frames.times, frames.fps, frames.tick)
+    if rate is not True:  # variable, or frame times that cannot be read: work on a constant-rate copy
         if work is None:
             raise ValueError(VFR)
         work.mkdir(parents=True, exist_ok=True)
         copy = cuts.constant_copy(video, work / "constant.mp4", frames.times)
         out = analyze(copy)
-        note = f"the video has a variable frame rate; it was read as a constant {out['source']['fps']:g} fps copy"
+        why = "has a variable frame rate" if rate is False else "has frame times that could not be read"
+        note = f"the video {why}; it was read as a constant {out['source']['fps']:g} fps copy"
         return {**out, "video": str(copy), "notes": [note, *out.get("notes", [])]}
     edges = [0.0]
     for t in cut_times(video, frames=frames):
@@ -91,18 +93,22 @@ def beats(shots: list[dict[str, float]], most: int = MAX_BEATS, longest: float |
     return [{"start": round(b["start"], 3), "end": round(b["end"], 3)} for b in out]
 
 
-def _frame(video: Path, t: float, dst: Path) -> Path:
-    subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{t:.3f}", "-i", str(video), "-map", "0:v:0",
+def _frame(video: Path, t: float, dst: Path, lead: float = 0.0) -> Path:
+    """The picture `t` seconds into the video stream (`lead`: where that stream starts in the file)."""
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{lead + t:.3f}", "-i", str(video), "-map", "0:v:0",
                     "-frames:v", "1", str(dst)], check=True, capture_output=True, timeout=60)
     return dst
 
 
 def _cut(video: Path, start: float, end: float, dst: Path, info: media.VideoInfo) -> Path:
     """That part of the video to the frame: from the frame `start` falls on up to the one `end` does, excluded. A
-    seek rounded to the millisecond can land a frame late, and one frame off at a cut shows."""
+    seek rounded to the millisecond can land a frame late, and one frame off at a cut shows. Times count from the
+    video stream's first frame; a seek counts from the file's start, which an audio lead (AAC priming, a stream
+    starting late) puts before it."""
     a, b = round(start * info.fps), round(end * info.fps)
-    seek = max(a / info.fps - 1.0, 0.0)  # a fast seek to just before, then the frames are picked by their times
-    t0, t1 = a / info.fps - seek, b / info.fps - seek
+    at_a, at_b = info.lead + a / info.fps, info.lead + b / info.fps
+    seek = max(at_a - 1.0, 0.0)  # a fast seek to just before, then the frames are picked by their times
+    t0, t1 = at_a - seek, at_b - seek
     half = 0.5 / info.fps
     audio = ["-map", "0:a:0", "-af", f"atrim=start={t0:.6f}:end={t1:.6f},asetpts=PTS-STARTPTS", "-c:a", "aac"] \
         if info.has_audio else ["-an"]
@@ -142,5 +148,5 @@ def draft(video: Path, shots: list[dict[str, float]], work: Path, footage: bool 
             notes.append(f"shot {i + 1} lasts {seconds:.1f} s in the video; an image shows for {hold:g} s")
         # a moment into the beat, not its first frame: that one may be a flash or the tail of a blend
         at = b["start"] + min(INTO, seconds / 2)
-        out.append({**beat, "image": str(_frame(video, at, work / f"beat{i + 1}.png")), "hold": round(hold, 2)})
+        out.append({**beat, "image": str(_frame(video, at, work / f"beat{i + 1}.png", info.lead)), "hold": round(hold, 2)})
     return {"shots": out, "segments": [{"preset": "cut"} for _ in out[1:]], "story": "", "notes": notes}

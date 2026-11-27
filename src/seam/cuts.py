@@ -10,6 +10,7 @@ after it is the picture before it, so a white frame between two different dark s
 from __future__ import annotations
 
 import itertools
+import json
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,20 +32,23 @@ RETURNED = 0.4  # the picture comes back: within this share of the change ...
 SAME = 6.0  # ... and this close in absolute terms (Seam's rule: a white frame between two dark shots is still a cut)
 IN_MOTION = 0.15  # a move: the frames either side already change by this share of the change (0.3 in the original
 # rules; a jump that stands 4x above a pan rarely has neighbours at 0.3x, so the camera-move test could never apply)
-ZOOMS = np.arange(0.8, 1.25 + 1e-9, 0.025)
+ZOOMS = 0.8 + 0.025 * np.arange(19)  # 0.8 .. 1.25
 SHIFTS = (6, 4)  # pixels at 64x36
-STEP_SLACK = 0.0015  # seconds: frame times are printed to the microsecond, rounded by the time base
+STEP_SLACK = 0.0015  # seconds a frame may sit off its slot (or one tick of the time base, if coarser)
+
 
 @dataclass(frozen=True)
 class Frames:
     gray: np.ndarray  # (n, 36, 64) uint8 (kept small: 2.3 KB a frame)
     times: list[float | None]  # each frame's presentation time
     fps: float  # the stream's stated rate
+    tick: float = 0.0  # one unit of the stream's time base
 
 
 def read(video: Path, size: tuple[int, int] = SIZE, fps: float | None = None) -> Frames:
     """Every frame of the video, decoded once to small gray pictures, and the time each is shown: the video packets'
-    times in display order, read without decoding (None for all when they do not match the frames one for one)."""
+    times in display order, read without decoding; when they do not match the frames one for one (a stream-copied
+    trim keeps packets it does not show), the decoded frames' own times, at the cost of a second decode."""
     media._ensure_ffmpeg()
     fps = fps or media.probe(video).fps
     w, h = size
@@ -55,25 +59,37 @@ def read(video: Path, size: tuple[int, int] = SIZE, fps: float | None = None) ->
         raise ValueError("not a readable video")
     n = len(run.stdout) // (w * h)
     gray = np.frombuffer(run.stdout[: n * w * h], np.uint8).reshape(n, h, w).copy()
-    packets = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time",
-                              "-of", "csv=p=0", str(video)], capture_output=True, text=True, check=False, timeout=120)
-    shown = []
-    for line in packets.stdout.split():
+    tick, shown = _times(video, "packet=pts_time", "packets", "pts_time")
+    if len(shown) == n and None not in shown:
+        return Frames(gray, sorted(shown), fps, tick)  # type: ignore[arg-type]
+    _, shown = _times(video, "frame=best_effort_timestamp_time", "frames", "best_effort_timestamp_time")
+    return Frames(gray, shown if len(shown) == n else [None] * n, fps, tick)
+
+
+def _times(video: Path, entry: str, key: str, field: str) -> tuple[float, list[float | None]]:
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", f"stream=time_base:{entry}",
+                          "-of", "json", str(video)], capture_output=True, text=True, check=False, timeout=600)
+    try:
+        d = json.loads(out.stdout or "{}")
+    except ValueError:
+        return 0.0, []
+    num, _, den = (d.get("streams") or [{}])[0].get("time_base", "0/1").partition("/")
+    tick = float(num) / float(den) if den and float(den) else 0.0
+    times: list[float | None] = []
+    for item in d.get(key, []):
         try:
-            shown.append(float(line.strip(",")))
-        except ValueError:
-            shown = []
-            break
-    times: list[float | None] = sorted(shown) if len(shown) == n else [None] * n
-    return Frames(gray, times, fps)
+            times.append(float(item[field]))
+        except (KeyError, TypeError, ValueError):
+            times.append(None)
+    return tick, times
 
 
-def steady(times: list[float | None], fps: float, slack: float = STEP_SLACK) -> bool | None:
+def steady(times: list[float | None], fps: float, tick: float = 0.0) -> bool | None:
     """True when every frame follows the one before by one frame at `fps`, False when one does not, None when the
     frames carry no times to tell."""
     if not fps or len(times) < 2 or any(t is None for t in times):
         return None
-    step = 1 / fps
+    step, slack = 1 / fps, max(STEP_SLACK, tick)
     return all(abs((b - a) - step) <= slack for a, b in itertools.pairwise(times))  # type: ignore[operator]
 
 
@@ -91,10 +107,15 @@ def _diff(a: np.ndarray, b: np.ndarray) -> float:
 def _typical(around: np.ndarray) -> tuple[float, float]:
     """The change a cut is measured against, and how many times above it a hard cut is."""
     moving = around >= MOVING
-    bursts = int((moving[1:] & ~moving[:-1]).sum()) if around.size > 1 else 0
-    if bursts >= BURSTS and moving.mean() <= HELD_SHARE:
-        return max(1.0, float(np.median(around[moving]))), HELD_RATIO
-    return max(1.0, float(np.median(around)) if around.size else 1.0), HARD[1]
+    bursts = int((moving & ~np.r_[False, moving[:-1]]).sum())
+    if around.size and bursts >= BURSTS and moving.mean() <= HELD_SHARE:
+        return max(1.0, _median(around[moving])), HELD_RATIO
+    return max(1.0, _median(around)), HARD[1]
+
+
+def _median(values: np.ndarray) -> float:
+    """The upper middle value (0 for none), as the original rules take it."""
+    return float(np.sort(values)[len(values) // 2]) if len(values) else 0.0
 
 
 def _moved(before: np.ndarray, after: np.ndarray) -> float:
@@ -104,8 +125,8 @@ def _moved(before: np.ndarray, after: np.ndarray) -> float:
     dys, dxs = np.arange(-SHIFTS[1], SHIFTS[1] + 1), np.arange(-SHIFTS[0], SHIFTS[0] + 1)
     best = float("inf")
     for s in ZOOMS:
-        ys = np.clip(np.rint(cy + (np.arange(h)[None, :] - cy - dys[:, None]) / s), 0, h - 1).astype(int)  # (dy, h)
-        xs = np.clip(np.rint(cx + (np.arange(w)[None, :] - cx - dxs[:, None]) / s), 0, w - 1).astype(int)  # (dx, w)
+        ys = np.clip(np.floor(cy + (np.arange(h)[None, :] - cy - dys[:, None]) / s + 0.5), 0, h - 1).astype(int)  # (dy, h)
+        xs = np.clip(np.floor(cx + (np.arange(w)[None, :] - cx - dxs[:, None]) / s + 0.5), 0, w - 1).astype(int)  # (dx, w)
         warped = before[ys[:, None, :, None], xs[None, :, None, :]].astype(np.float32)  # (dy, dx, h, w)
         best = min(best, float(np.abs(warped - after.astype(np.float32)).mean(axis=(2, 3)).min()))
     return best
@@ -140,7 +161,7 @@ def find(gray: np.ndarray) -> tuple[list[Cut], list[NotCut]]:
         typical, ratio = _typical(around)
         hard = d[i] >= HARD[0] and d[i] >= ratio * typical
         biggest = float(around.max()) if around.size else 0.0
-        soft = (d[i] >= SOFT[0] and d[i] >= SOFT[1] * max(1.0, float(np.median(around)) if around.size else 1.0)
+        soft = (d[i] >= SOFT[0] and d[i] >= SOFT[1] * max(1.0, _median(around))
                 and d[i] >= SOFT[2] * max(1.0, biggest))
         if hard or soft:
             hits.append(i)
@@ -156,13 +177,14 @@ def find(gray: np.ndarray) -> tuple[list[Cut], list[NotCut]]:
         change = float(d[c:e + 1].max())
         if len(run) > LONG:
             held = _typical(np.r_[d[max(1, c - NEIGHBOURS):c], d[e + 1:e + 1 + NEIGHBOURS]])[1] == HELD_RATIO
-            if held or all(_tones(gray[c - 1], gray[k]) >= SAME_TONES for k in range(c, e + 1)):
+            if held or all(_tones(gray[c - 1], gray[k]) >= SAME_TONES for k in range(c, min(e + 2, n))):
                 not_cuts.append(NotCut(c, "move"))
                 continue
             cuts.append(Cut(c, len(run), change))
             continue
         back = RETURNED * change
-        flash = any(e + k < n and (x := _diff(gray[c - 1], gray[e + k])) < back and x <= SAME
+        flash = any((e + k < n and (x := _diff(gray[c - 1], gray[e + k])) < back and x <= SAME)
+                    or (c - k >= 0 and (y := _diff(gray[c - k], gray[e])) < back and y <= SAME)
                     for k in range(1, FLASH_FRAMES + 1))
         if flash:
             not_cuts.append(NotCut(c, "flash"))
@@ -190,7 +212,8 @@ def eval_rate(rate: str) -> float:
 def constant_copy(video: Path, dst: Path, times: list[float | None]) -> Path:
     """A constant-rate copy of a variable-rate video, with its sound: at the stream's stated rate when that is a
     standard one (dropped frames lower the average, not the rate the video was made at), else at the standard rate
-    nearest its average. Each output frame shows the picture on screen at its time, so cuts keep their times."""
+    nearest its average. Each output frame shows the picture on screen at its time: a change between two slots appears at the later one,
+    never before it was shown."""
     info = media.probe(video)
     rate = nearest_rate(info.fps)
     if abs(eval_rate(rate) - info.fps) > 0.001 * info.fps:
@@ -199,6 +222,6 @@ def constant_copy(video: Path, dst: Path, times: list[float | None]) -> Path:
         rate = nearest_rate(average)
     audio = ["-map", "0:a:0", "-c:a", "aac"] if info.has_audio else ["-an"]
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(video), "-map", "0:v:0", *audio,
-                    "-vf", f"fps={rate}:round=down", "-c:v", "libx264", "-crf", "16", "-preset", "veryfast",
+                    "-vf", f"fps={rate}:round=up", "-c:v", "libx264", "-crf", "16", "-preset", "veryfast",
                     "-pix_fmt", "yuv420p", str(dst)], check=True, capture_output=True, timeout=900)
     return dst

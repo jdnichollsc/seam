@@ -110,3 +110,66 @@ def test_shots_carry_their_frames(tmp_path: Path):
             "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0", "-pix_fmt", "yuv420p", str(clip))
     shots = remake.analyze(clip)["shots"]
     assert [(s["start_frame"], s["end_frame"]) for s in shots] == [(0, 24), (24, 60)]
+
+
+# -- found in review -----------------------------------------------------------------------------
+def test_a_two_frame_flash_leaves_no_cut_on_the_way_back():
+    found, not_cuts = cuts.find(_flat((30, 30), (250, 2), (30, 30)))
+    assert found == [] and {n.kind for n in not_cuts} == {"flash"}
+
+
+def test_animation_on_twos_is_measured_against_its_moving_frames():
+    levels = [100, 110, 110, 120, 120, 140, 150, 150, 160, 160]  # every other frame repeats; one step is twice the rest
+    assert cuts.find(_flat(*[(v, 1) for v in levels]))[0] == []
+
+
+@pytest.mark.parametrize("fps", [24, 25, 30, 60])
+def test_a_hard_cut_is_on_its_frame_at_any_rate(tmp_path: Path, fps: int):
+    clip = tmp_path / "two.mp4"
+    _ffmpeg("-f", "lavfi", "-i", f"testsrc=s=160x96:r={fps}:d=1", "-f", "lavfi", "-i", f"testsrc2=s=160x96:r={fps}:d=1",
+            "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0", "-pix_fmt", "yuv420p", str(clip))
+    shots = remake.analyze(clip)["shots"]
+    assert [(s["start_frame"], s["end_frame"]) for s in shots] == [(0, fps), (fps, 2 * fps)]
+
+
+def _three_shots(dst: Path, frames: list[int]) -> Path:
+    colours = ("black", "white", "navy")
+    inputs = [x for i, n in enumerate(frames) for x in ("-f", "lavfi", "-i", f"color=c={colours[i]}:s=160x96:r=30:d={n / 30}")]
+    _ffmpeg(*inputs, "-f", "lavfi", "-i", f"sine=d={sum(frames) / 30}", "-filter_complex",
+            "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]", "-map", "[v]", "-map", "3:a", "-pix_fmt", "yuv420p", "-c:a", "aac", str(dst))
+    return dst
+
+
+def test_footage_is_cut_to_the_frame_when_the_picture_starts_after_the_sound(tmp_path: Path):
+    frames = [31, 46, 60]
+    plain = _three_shots(tmp_path / "plain.mp4", frames)
+    late = tmp_path / "late.mp4"  # the same picture, half a second after the file (and its sound) starts
+    _ffmpeg("-itsoffset", "0.5", "-i", str(plain), "-i", str(plain), "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", str(late))
+    assert media.probe(late).lead == pytest.approx(0.5, abs=0.05)
+    made = remake.draft(late, remake.analyze(late)["shots"], tmp_path / "work", footage=True)
+    for shot, n, level in zip(made["shots"], frames, (16, 235, 30)):
+        gray = cuts.read(Path(shot["clip"])).gray
+        means = gray.reshape(len(gray), -1).mean(axis=1)
+        assert len(gray) == n and means.max() - means.min() < 3 and abs(means.mean() - level) < 25  # one colour only
+
+
+def test_a_constant_copy_never_shows_a_picture_before_it_was_shown(tmp_path: Path):
+    clip = tmp_path / "offgrid.mkv"  # white from 1.020 s: between two slots at 30 fps
+    _ffmpeg("-f", "lavfi", "-i", "color=c=black:s=160x96:r=30:d=1", "-f", "lavfi", "-i", "color=c=white:s=160x96:r=30:d=1",
+            "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0,setpts='PTS+if(gte(N,30),0.020/TB,0)'",
+            "-fps_mode", "passthrough", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(clip))
+    f = cuts.read(clip)
+    assert cuts.steady(f.times, f.fps, f.tick) is False
+    copy = cuts.constant_copy(clip, tmp_path / "copy.mp4", f.times)
+    g = cuts.read(copy)
+    first_white = int(np.argmax(g.gray.reshape(len(g.gray), -1).mean(axis=1) > 128))
+    assert first_white == 31  # the slot at 1.033 s, not the one at 1.000 s
+
+
+def test_frame_times_are_read_from_the_frames_when_packets_do_not_match(tmp_path: Path):
+    src = tmp_path / "src.mp4"
+    _ffmpeg("-f", "lavfi", "-i", "testsrc=s=160x96:r=30:d=4", "-c:v", "libx264", "-g", "60", "-pix_fmt", "yuv420p", str(src))
+    trimmed = tmp_path / "trimmed.mp4"  # a stream copy from mid-GOP keeps packets it does not show
+    _ffmpeg("-ss", "1.3", "-i", str(src), "-c", "copy", str(trimmed))
+    f = cuts.read(trimmed)
+    assert None not in f.times and cuts.steady(f.times, f.fps, f.tick) is True

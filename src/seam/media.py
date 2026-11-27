@@ -35,12 +35,13 @@ class VideoInfo:
     frames: int
     duration: float
     has_audio: bool
+    lead: float = 0.0  # seconds the first picture comes after the file's start (an audio lead, AAC priming)
 
 
 def probe(path: Path) -> VideoInfo:
     _ensure_ffmpeg()
     out = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
-                          "stream=codec_type,width,height,r_frame_rate,nb_frames,duration:format=duration",
+                          "stream=codec_type,width,height,r_frame_rate,nb_frames,duration,start_time:format=duration,start_time",
                           "-of", "json", str(path)], capture_output=True, text=True, check=True, timeout=60).stdout
     d = json.loads(out)
     v = next(s for s in d["streams"] if s["codec_type"] == "video")
@@ -49,7 +50,15 @@ def probe(path: Path) -> VideoInfo:
     duration = float(v.get("duration") or d["format"]["duration"])
     return VideoInfo(width=v["width"], height=v["height"], fps=float(num) / float(den),
                      frames=int(v.get("nb_frames", 0) or 0), duration=duration,
-                     has_audio=any(s["codec_type"] == "audio" for s in d["streams"]))
+                     has_audio=any(s["codec_type"] == "audio" for s in d["streams"]),
+                     lead=max(0.0, _seconds(v.get("start_time")) - _seconds(d["format"].get("start_time"))))
+
+
+def _seconds(value: object) -> float:
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def output_size(width: int, height: int, megapixels: float = 0.9, multiple: int = 32) -> tuple[int, int]:
