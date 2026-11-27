@@ -207,3 +207,59 @@ def test_frame_times_are_read_from_the_frames_when_packets_do_not_match(tmp_path
     _ffmpeg("-ss", "1.3", "-i", str(src), "-c", "copy", str(trimmed))
     f = cuts.read(trimmed)
     assert None not in f.times and cuts.steady(f.times, f.fps, f.tick) is True
+
+
+def test_a_cut_right_after_a_flash_is_kept():
+    found, _ = cuts.find(_flat((30, 30), (250, 2), (30, 1), (120, 30)))  # back for one frame, then a new shot
+    assert [c.frame for c in found] == [33]
+
+
+def test_two_flashes_before_a_cut_do_not_hide_it():
+    found, _ = cuts.find(_flat((20, 25), (255, 4), (20, 4), (70, 9), (255, 2), (70, 30)))
+    assert [c.frame for c in found] == [33]
+
+
+def test_flashes_back_to_back_and_at_the_very_end_are_not_cuts():
+    assert cuts.find(_flat((30, 30), (250, 1), (30, 1), (150, 3), (30, 30)))[0] == []
+    assert cuts.find(_flat((30, 30), (250, 1), (30, 1)))[0] == []
+
+
+def test_a_cut_followed_at_once_by_a_flash_keeps_the_cut():
+    found, _ = cuts.find(_flat((30, 30), (120, 1), (250, 1), (120, 30)))
+    assert [c.frame for c in found] == [30]
+
+
+def test_random_shots_and_flashes_give_one_cut_per_change_of_shot():
+    """Flat shots of 14-52 frames at levels at least 40 apart, with a flash of 1-4 frames inside some, on some of
+    their cuts and close to the end (three or more flashes within half a second of a cut are out of reach: they
+    read as animation on twos): a cut for every change of shot, within a few frames of the flash that may
+    cover it, and no other."""
+    rng = np.random.default_rng(7)
+    for _ in range(400):
+        parts: list[tuple[float, int]] = []
+        boundaries: list[tuple[int, int]] = []  # frames a cut may be reported in, per change of shot
+        level, at = float(rng.choice([20, 70, 120, 170])), 0
+
+        def flash(shot: float, parts: list[tuple[float, int]] = parts) -> int:
+            n = int(rng.integers(1, 5))
+            parts.append((float(rng.choice([v for v in (0, 128, 255) if abs(v - shot) >= 100])), n))
+            return n
+
+        for shot in range(int(rng.integers(1, 6))):
+            if shot:
+                new = float(rng.choice([v for v in (20, 70, 120, 170) if v != level]))
+                start = at
+                if rng.random() < 0.3:  # a flash on the cut
+                    at += flash(max(level, new) if abs(max(level, new) - 128) >= 100 else min(level, new))
+                boundaries.append((start, at))
+                level = new
+            length = int(rng.integers(14, 41))
+            parts.append((level, length))
+            at += length
+            for _ in range(int(rng.integers(0, 2))):  # a flash inside the shot, then at least a frame of it
+                at += flash(level)
+                gap = int(rng.integers(1, 12))
+                parts.append((level, gap))
+                at += gap
+        found = [c.frame for c in cuts.find(_flat(*parts))[0]]
+        assert len(found) == len(boundaries) and all(a - 5 <= f <= b for f, (a, b) in zip(found, boundaries)), (parts, found)

@@ -3,8 +3,12 @@
 The cut rules are reimplemented from an open shot detector (credited in the README; no code taken): a hard cut is
 a large change far above the change around it, a soft cut (a jump cut or punch-in within one take) a smaller change
 that stands alone; a run of changing frames is one cut, unless the picture comes back (a flash) or the change is the
-camera moving (the frame before, shifted or zoomed, is the frame after). Seam counts a flash only when the picture
-after it is the picture before it, so a white frame between two different dark shots is still a cut.
+camera moving (the frame before, shifted or zoomed, is the frame after). Seam's own: sharp changes a few frames
+apart are judged as one event, and it is a flash only when the picture after it all is the picture before it, so a
+white frame between two different dark shots is still a cut.
+
+Known limit: three or more flashes within half a second of a cut read as animation on twos (every other frame
+changing), where a cut must stand three times above the flashes; a cut no stronger than them is missed.
 """
 
 from __future__ import annotations
@@ -24,7 +28,8 @@ NEIGHBOURS = 12  # frames each side a change is compared with
 HARD = (12.0, 4.0)  # mean gray change (0-255) a hard cut reaches, and times the typical change around it
 HELD_RATIO = 3.0  # ... for animation on twos (most frames repeat), whose typical change is taken over moving frames
 SOFT = (10.0, 8.0, 4.0)  # a soft cut: level, times the median around it, times the largest around it
-MOVING, BURSTS, HELD_SHARE = 0.5, 4, 0.6  # animation on twos: >= 4 bursts of change, at most 60 % of frames moving
+MOVING, BURSTS, HELD_SHARE = 0.5, 4, (0.25, 0.6)  # animation on twos: >= 4 bursts of change, 25-60 % of frames
+# moving (the lower bound is Seam's: two flashes near a cut are 4 bursts too, and hid the cut)
 LONG = 3  # a run of changing frames longer than this is a whip or a dissolve, judged as a whole
 SAME_TONES = 0.8  # a long run whose tones stay this close to the picture before is the camera moving
 FLASH_FRAMES = 4  # frames a flash can last
@@ -113,7 +118,7 @@ def _typical(around: np.ndarray) -> tuple[float, float]:
     """The change a cut is measured against, and how many times above it a hard cut is."""
     moving = around >= MOVING
     bursts = int((moving & ~np.r_[False, moving[:-1]]).sum())
-    if around.size and bursts >= BURSTS and moving.mean() <= HELD_SHARE:
+    if around.size and bursts >= BURSTS and HELD_SHARE[0] <= moving.mean() <= HELD_SHARE[1]:
         return max(1.0, _median(around[moving])), HELD_RATIO
     return max(1.0, _median(around)), HARD[1]
 
@@ -177,36 +182,62 @@ def find(gray: np.ndarray) -> tuple[list[Cut], list[NotCut]]:
         else:
             runs.append([i])
     cuts, not_cuts = [], []
-    before: int | None = None  # where the sharp change before this one started
-    for run in runs:
-        c, e = run[0], run[-1]  # frames c..e each changed sharply from the one before
+
+    def returns(c: int, e: int) -> int:
+        """How many frames after frame e the picture before frame c is back (0: it is not, within a flash's length).
+        The last frame stands in when the video ends first."""
+        back = RETURNED * float(d[c:e + 1].max())
+        return next((k for k in range(1, FLASH_FRAMES + 1)
+                     if (x := _diff(gray[c - 1], gray[min(e + k, n - 1)])) < back and x <= SAME), 0)
+
+    def past(back_at: int, start: int) -> int:
+        """The first run from `start` on that is not part of a flash whose picture is back at frame `back_at`: the
+        change into that frame belongs to the flash; a change right after it does not."""
+        m = next((m for m in range(start, len(runs)) if runs[m][-1] >= back_at), len(runs))
+        if m < len(runs) and runs[m][0] <= back_at:
+            runs[m] = [f for f in runs[m] if f > back_at]
+            m += not runs[m]
+        return m
+
+    i = 0
+    while i < len(runs):
+        c, e = runs[i][0], runs[i][-1]  # frames c..e each changed sharply from the one before
         change = float(d[c:e + 1].max())
-        if len(run) > LONG:
-            before = c
+        if len(runs[i]) > LONG:
+            i += 1
             held = _typical(np.r_[d[max(1, c - NEIGHBOURS):c], d[e + 1:e + 1 + NEIGHBOURS]])[1] == HELD_RATIO
             if held or all(_tones(gray[c - 1], gray[k]) >= SAME_TONES for k in range(c, min(e + 2, n))):
                 not_cuts.append(NotCut(c, "move"))
-                continue
-            cuts.append(Cut(c, len(run), change))
+            elif returns(c, e):  # a strobe: every frame changes, and the picture before is back after it
+                not_cuts.append(NotCut(c, "flash"))
+            else:
+                cuts.append(Cut(c, e - c + 1, change))
             continue
-        back = RETURNED * change
-        # the picture before comes back within a few frames (this run is where the flash starts) ...
-        flash = any(e + k < n and (x := _diff(gray[c - 1], gray[e + k])) < back and x <= SAME
-                    for k in range(1, FLASH_FRAMES + 1))
-        # ... or this run is where a flash ends: a sharp change started it a few frames ago, and the picture after
-        # is the one before that change (not just any picture seen lately: a ramp into a flash is still a cut)
-        if not flash and before is not None and c - before <= FLASH_FRAMES:
-            y = _diff(gray[before - 1], gray[min(e + 1, n - 1)])
-            flash = y < back and y <= SAME
-        before = c
-        if flash:
+        # a flash: the picture before is back a few frames after this change, or after the changes that follow it
+        # within a flash's length (a flash goes up and comes down; flashes follow each other)
+        j, k = i, returns(c, e)
+        while not k and j + 1 < len(runs) and len(runs[j + 1]) <= LONG and runs[j + 1][0] - runs[j][-1] <= FLASH_FRAMES:
+            j += 1
+            k = returns(c, runs[j][-1])
+        if k:
             not_cuts.append(NotCut(c, "flash"))
+            i = past(runs[j][-1] + k, j + 1)
             continue
-        moving = (c - 1 >= 1 and d[c - 1] >= IN_MOTION * change and e + 1 < n and d[e + 1] >= IN_MOTION * change)
-        if moving and _moved(gray[c - 1], gray[e]) < back:
+        if j == i and c - 1 >= 1 and e + 1 < n and min(d[c - 1], d[e + 1]) >= IN_MOTION * change \
+                and _moved(gray[c - 1], gray[e]) < RETURNED * change:
             not_cuts.append(NotCut(c, "move"))
+            i += 1
             continue
-        cuts.append(Cut(c, len(run), change))
+        cuts.append(Cut(c, e - c + 1, change))
+        # the changes right after it: a flash of their own (its picture comes back), or still this cut settling
+        # (a flash that lands on the cut), which is not a second cut
+        m = i + 1
+        while m <= j:
+            k = returns(runs[m][0], runs[m][-1])
+            if k:
+                not_cuts.append(NotCut(runs[m][0], "flash"))
+            m = past(runs[m][-1] + k, m + 1) if k else m + 1
+        i = max(m, j + 1)
     return cuts, not_cuts
 
 
