@@ -9,7 +9,6 @@ after it is the picture before it, so a white frame between two different dark s
 
 from __future__ import annotations
 
-import itertools
 import json
 import subprocess
 from dataclasses import dataclass
@@ -85,14 +84,15 @@ def _times(video: Path, entry: str, key: str, field: str) -> tuple[float, list[f
 
 
 def steady(times: list[float | None], fps: float, tick: float = 0.0) -> bool | None:
-    """True when every frame follows the one before by one frame at `fps`, False when one does not, None when the
-    frames carry no times to tell."""
+    """True when frame i is shown i frames at `fps` after the first, False when one is not, None when the frames
+    carry no times to tell. Times are rounded to the time base, so each may sit a tick off its slot; a dropped frame
+    puts every later one a whole frame off, which the cap keeps outside the slack even at one tick a frame (AVI)."""
     if not fps or len(times) < 2 or any(t is None for t in times):
         return None
     step = 1 / fps
-    # a coarse time base (AVI: one tick a frame) must not widen the slack to where a dropped frame fits
-    slack = min(max(STEP_SLACK, tick), 0.4 * step)
-    return all(abs((b - a) - step) <= slack for a, b in itertools.pairwise(times))  # type: ignore[operator]
+    slack = min(max(STEP_SLACK, tick), 0.75 * step)
+    first = times[0]
+    return all(abs(t - first - i * step) <= slack for i, t in enumerate(times))  # type: ignore[operator]
 
 
 def _changes(gray: np.ndarray) -> np.ndarray:
@@ -185,9 +185,14 @@ def find(gray: np.ndarray) -> tuple[list[Cut], list[NotCut]]:
             cuts.append(Cut(c, len(run), change))
             continue
         back = RETURNED * change
-        flash = any((e + k < n and (x := _diff(gray[c - 1], gray[e + k])) < back and x <= SAME)
-                    or (c - k >= 0 and e + 1 < n and (y := _diff(gray[c - k], gray[e + 1])) < back and y <= SAME)
+        # the picture before comes back within a few frames (this run is where the flash starts) ...
+        flash = any(e + k < n and (x := _diff(gray[c - 1], gray[e + k])) < back and x <= SAME
                     for k in range(1, FLASH_FRAMES + 1))
+        # ... or the picture after is one shown just before the flash (this run is where it ends); the picture
+        # before a flash of FLASH_FRAMES frames is one frame further back
+        after = gray[min(e + 1, n - 1)]
+        flash = flash or any(c - k >= 0 and (y := _diff(gray[c - k], after)) < back and y <= SAME
+                             for k in range(1, FLASH_FRAMES + 2))
         if flash:
             not_cuts.append(NotCut(c, "flash"))
             continue

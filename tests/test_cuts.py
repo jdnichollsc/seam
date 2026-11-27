@@ -79,6 +79,13 @@ def test_steady_times():
     assert cuts.steady([0.0, None, 2 / 30], 30.0) is None
     assert cuts.steady([0, 0.04, 0.12, 0.16], 25.0, 0.04) is False  # a dropped frame, one tick a frame (AVI)
     assert cuts.steady([i * 0.04 for i in range(50)], 25.0, 0.04) is True
+    for num, den in ((24000, 1001), (30000, 1001), (60000, 1001), (24, 1), (25, 1), (60, 1)):  # rounded times
+        for digits in (3, 2):  # a time base of 1 ms, 10 ms
+            times = [round(i * den / num, digits) for i in range(600)]
+            assert cuts.steady(times, num / den, 10.0 ** -digits) is True
+        dropped = [round(i * den / num, 3) for i in range(600) if i != 300]
+        assert cuts.steady(dropped, num / den, 0.001) is False
+    assert cuts.steady([i / 29.97 for i in range(3000)], 30.0) is False  # not the rate it states: frames drift
     assert cuts.nearest_rate(29.9) == "30000/1001" and cuts.nearest_rate(24.2) == "24"
 
 
@@ -115,9 +122,14 @@ def test_shots_carry_their_frames(tmp_path: Path):
 
 
 # -- found in review -----------------------------------------------------------------------------
-def test_a_two_frame_flash_leaves_no_cut_on_the_way_back():
-    found, not_cuts = cuts.find(_flat((30, 30), (250, 2), (30, 30)))
+@pytest.mark.parametrize("length", [1, 2, 3, 4])
+def test_a_flash_of_up_to_four_frames_leaves_no_cut_on_the_way_back(length: int):
+    found, not_cuts = cuts.find(_flat((30, 30), (250, length), (30, 30)))
     assert found == [] and {n.kind for n in not_cuts} == {"flash"}
+
+
+def test_a_flash_that_returns_on_the_last_frame_is_not_a_cut():
+    assert cuts.find(_flat((30, 30), (250, 2), (30, 1)))[0] == []
 
 
 def test_a_flash_that_settles_on_another_picture_is_a_cut():
