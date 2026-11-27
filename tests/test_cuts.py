@@ -142,7 +142,9 @@ def test_a_ramp_into_a_flash_does_not_hide_the_cut_under_it():
 
 
 def test_a_flash_that_settles_on_another_picture_is_a_cut():
-    found, _ = cuts.find(_flat((0, 30), (255, 1), (0, 1), (9, 30)))  # back to black for a frame, then a new shot
+    found, _ = cuts.find(_flat((0, 30), (255, 1), (0, 1), (40, 30)))  # back to black for a frame, then a new shot
+    assert [c.frame for c in found] == [32]
+    found, _ = cuts.find(_flat((0, 30), (255, 2), (40, 30)))  # no frame of black in between: the cut is under the flash
     assert [c.frame for c in found] == [30]
 
 
@@ -209,6 +211,11 @@ def test_frame_times_are_read_from_the_frames_when_packets_do_not_match(tmp_path
     assert None not in f.times and cuts.steady(f.times, f.fps, f.tick) is True
 
 
+def test_a_strobe_of_several_levels_is_not_a_cut():
+    assert cuts.find(_flat((30, 30), (250, 1), (100, 1), (250, 1), (100, 2), (30, 30)))[0] == []
+    assert cuts.find(_flat((30, 30), (250, 2), (100, 1), (250, 1), (100, 1), (250, 1), (30, 30)))[0] == []
+
+
 def test_a_cut_right_after_a_flash_is_kept():
     found, _ = cuts.find(_flat((30, 30), (250, 2), (30, 1), (120, 30)))  # back for one frame, then a new shot
     assert [c.frame for c in found] == [33]
@@ -232,8 +239,8 @@ def test_a_cut_followed_at_once_by_a_flash_keeps_the_cut():
 def test_random_shots_and_flashes_give_one_cut_per_change_of_shot():
     """Flat shots of 14-52 frames at levels at least 40 apart, with a flash of 1-4 frames inside some, on some of
     their cuts and close to the end (three or more flashes within half a second of a cut are out of reach: they
-    read as animation on twos): a cut for every change of shot, within a few frames of the flash that may
-    cover it, and no other."""
+    read as animation on twos): a cut for every change of shot, on it or within the flash that covers it,
+    and no other."""
     rng = np.random.default_rng(7)
     for _ in range(400):
         parts: list[tuple[float, int]] = []
@@ -262,4 +269,4 @@ def test_random_shots_and_flashes_give_one_cut_per_change_of_shot():
                 parts.append((level, gap))
                 at += gap
         found = [c.frame for c in cuts.find(_flat(*parts))[0]]
-        assert len(found) == len(boundaries) and all(a - 5 <= f <= b for f, (a, b) in zip(found, boundaries)), (parts, found)
+        assert len(found) == len(boundaries) and all(a <= f <= b for f, (a, b) in zip(found, boundaries)), (parts, found)

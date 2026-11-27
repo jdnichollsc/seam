@@ -183,12 +183,12 @@ def find(gray: np.ndarray) -> tuple[list[Cut], list[NotCut]]:
             runs.append([i])
     cuts, not_cuts = [], []
 
-    def returns(c: int, e: int) -> int:
-        """How many frames after frame e the picture before frame c is back (0: it is not, within a flash's length).
-        The last frame stands in when the video ends first."""
+    def returns(c: int, e: int) -> int | None:
+        """The frame, from e to a flash's length after it, where the picture before frame c is back (None: it is
+        not). The last frame stands in when the video ends first."""
         back = RETURNED * float(d[c:e + 1].max())
-        return next((k for k in range(1, FLASH_FRAMES + 1)
-                     if (x := _diff(gray[c - 1], gray[min(e + k, n - 1)])) < back and x <= SAME), 0)
+        return next((min(e + k, n - 1) for k in range(0 if e > c else 1, FLASH_FRAMES + 1)
+                     if (x := _diff(gray[c - 1], gray[min(e + k, n - 1)])) < back and x <= SAME), None)
 
     def past(back_at: int, start: int) -> int:
         """The first run from `start` on that is not part of a flash whose picture is back at frame `back_at`: the
@@ -204,39 +204,40 @@ def find(gray: np.ndarray) -> tuple[list[Cut], list[NotCut]]:
         c, e = runs[i][0], runs[i][-1]  # frames c..e each changed sharply from the one before
         change = float(d[c:e + 1].max())
         if len(runs[i]) > LONG:
-            i += 1
             held = _typical(np.r_[d[max(1, c - NEIGHBOURS):c], d[e + 1:e + 1 + NEIGHBOURS]])[1] == HELD_RATIO
             if held or all(_tones(gray[c - 1], gray[k]) >= SAME_TONES for k in range(c, min(e + 2, n))):
                 not_cuts.append(NotCut(c, "move"))
-            elif returns(c, e):  # a strobe: every frame changes, and the picture before is back after it
-                not_cuts.append(NotCut(c, "flash"))
-            else:
-                cuts.append(Cut(c, e - c + 1, change))
-            continue
+                i += 1
+                continue
         # a flash: the picture before is back a few frames after this change, or after the changes that follow it
-        # within a flash's length (a flash goes up and comes down; flashes follow each other)
-        j, k = i, returns(c, e)
-        while not k and j + 1 < len(runs) and len(runs[j + 1]) <= LONG and runs[j + 1][0] - runs[j][-1] <= FLASH_FRAMES:
+        # within a flash's length (a flash goes up and comes down; flashes and strobes follow each other)
+        j, at = i, returns(c, e)
+        while at is None and j + 1 < len(runs) and runs[j + 1][0] - runs[j][-1] <= FLASH_FRAMES:
             j += 1
-            k = returns(c, runs[j][-1])
-        if k:
+            at = returns(c, runs[j][-1])
+        if at is not None:
             not_cuts.append(NotCut(c, "flash"))
-            i = past(runs[j][-1] + k, j + 1)
+            i = past(at, j + 1)
             continue
         if j == i and c - 1 >= 1 and e + 1 < n and min(d[c - 1], d[e + 1]) >= IN_MOTION * change \
                 and _moved(gray[c - 1], gray[e]) < RETURNED * change:
             not_cuts.append(NotCut(c, "move"))
             i += 1
             continue
-        cuts.append(Cut(c, e - c + 1, change))
+        # a flash that ends in this same run of changes: the cut is where the picture before was last seen
+        seen = [f for f in range(c, e) if (x := _diff(gray[c - 1], gray[f])) < RETURNED * change and x <= SAME]
+        if seen:
+            not_cuts.append(NotCut(c, "flash"))
+            c = seen[-1] + 1
+        cuts.append(Cut(c, e - c + 1, float(d[c:e + 1].max())))
         # the changes right after it: a flash of their own (its picture comes back), or still this cut settling
         # (a flash that lands on the cut), which is not a second cut
         m = i + 1
         while m <= j:
-            k = returns(runs[m][0], runs[m][-1])
-            if k:
+            at = returns(runs[m][0], runs[m][-1])
+            if at is not None:
                 not_cuts.append(NotCut(runs[m][0], "flash"))
-            m = past(runs[m][-1] + k, m + 1) if k else m + 1
+            m = past(at, m + 1) if at is not None else m + 1
         i = max(m, j + 1)
     return cuts, not_cuts
 
