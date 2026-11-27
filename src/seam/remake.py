@@ -40,7 +40,8 @@ def analyze(video: Path, work: Path | None = None) -> dict[str, Any]:
     if info.duration > MAX_SECONDS + 0.05:
         raise ValueError(f"a reference video is up to {MAX_SECONDS / 60:g} minutes (this one is {info.duration:.0f} s)")
     frames = cuts.read(video, fps=info.fps)
-    rate = cuts.steady(frames.times, frames.fps, frames.tick)
+    # one frame has no rate to check
+    rate = True if len(frames.gray) < 2 else cuts.steady(frames.times, frames.fps, frames.tick)
     if rate is not True:  # variable, or frame times that cannot be read: work on a constant-rate copy
         if work is None:
             raise ValueError(VFR)

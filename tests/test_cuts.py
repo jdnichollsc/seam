@@ -77,6 +77,8 @@ def test_steady_times():
     assert cuts.steady([round(i / 30, 4) for i in range(90)], 30.0) is True  # printed to a few digits
     assert cuts.steady([i / 30 + (0.02 if i > 40 else 0) for i in range(90)], 30.0) is False
     assert cuts.steady([0.0, None, 2 / 30], 30.0) is None
+    assert cuts.steady([0, 0.04, 0.12, 0.16], 25.0, 0.04) is False  # a dropped frame, one tick a frame (AVI)
+    assert cuts.steady([i * 0.04 for i in range(50)], 25.0, 0.04) is True
     assert cuts.nearest_rate(29.9) == "30000/1001" and cuts.nearest_rate(24.2) == "24"
 
 
@@ -116,6 +118,17 @@ def test_shots_carry_their_frames(tmp_path: Path):
 def test_a_two_frame_flash_leaves_no_cut_on_the_way_back():
     found, not_cuts = cuts.find(_flat((30, 30), (250, 2), (30, 30)))
     assert found == [] and {n.kind for n in not_cuts} == {"flash"}
+
+
+def test_a_flash_that_settles_on_another_picture_is_a_cut():
+    found, _ = cuts.find(_flat((0, 30), (255, 1), (0, 1), (9, 30)))  # back to black for a frame, then a new shot
+    assert [c.frame for c in found] == [30]
+
+
+def test_a_single_frame_is_not_called_variable_rate(tmp_path: Path):
+    clip = tmp_path / "one.mp4"
+    _ffmpeg("-f", "lavfi", "-i", "color=c=red:s=160x96:r=30", "-frames:v", "1", "-pix_fmt", "yuv420p", str(clip))
+    assert len(remake.analyze(clip)["shots"]) == 1
 
 
 def test_animation_on_twos_is_measured_against_its_moving_frames():

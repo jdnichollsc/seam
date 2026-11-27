@@ -89,7 +89,9 @@ def steady(times: list[float | None], fps: float, tick: float = 0.0) -> bool | N
     frames carry no times to tell."""
     if not fps or len(times) < 2 or any(t is None for t in times):
         return None
-    step, slack = 1 / fps, max(STEP_SLACK, tick)
+    step = 1 / fps
+    # a coarse time base (AVI: one tick a frame) must not widen the slack to where a dropped frame fits
+    slack = min(max(STEP_SLACK, tick), 0.4 * step)
     return all(abs((b - a) - step) <= slack for a, b in itertools.pairwise(times))  # type: ignore[operator]
 
 
@@ -184,7 +186,7 @@ def find(gray: np.ndarray) -> tuple[list[Cut], list[NotCut]]:
             continue
         back = RETURNED * change
         flash = any((e + k < n and (x := _diff(gray[c - 1], gray[e + k])) < back and x <= SAME)
-                    or (c - k >= 0 and (y := _diff(gray[c - k], gray[e])) < back and y <= SAME)
+                    or (c - k >= 0 and e + 1 < n and (y := _diff(gray[c - k], gray[e + 1])) < back and y <= SAME)
                     for k in range(1, FLASH_FRAMES + 1))
         if flash:
             not_cuts.append(NotCut(c, "flash"))
