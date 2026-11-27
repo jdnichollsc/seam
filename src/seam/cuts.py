@@ -9,6 +9,7 @@ after it is the picture before it, so a white frame between two different dark s
 
 from __future__ import annotations
 
+import itertools
 import json
 import subprocess
 from dataclasses import dataclass
@@ -84,15 +85,17 @@ def _times(video: Path, entry: str, key: str, field: str) -> tuple[float, list[f
 
 
 def steady(times: list[float | None], fps: float, tick: float = 0.0) -> bool | None:
-    """True when frame i is shown i frames at `fps` after the first, False when one is not, None when the frames
-    carry no times to tell. Times are rounded to the time base, so each may sit a tick off its slot; a dropped frame
-    puts every later one a whole frame off, which the cap keeps outside the slack even at one tick a frame (AVI)."""
+    """True when frame i is shown i frames at `fps` after the first and each follows the one before by about a
+    frame, False when one does not, None when the frames carry no times to tell. Times are rounded to the time base,
+    so each may sit a tick off its slot; a dropped frame puts every later one a whole frame off its slot, and a
+    dropped or repeated time leaves a gap of two frames or none, all outside the slack even at one tick a frame."""
     if not fps or len(times) < 2 or any(t is None for t in times):
         return None
     step = 1 / fps
     slack = min(max(STEP_SLACK, tick), 0.75 * step)
     first = times[0]
-    return all(abs(t - first - i * step) <= slack for i, t in enumerate(times))  # type: ignore[operator]
+    return (all(abs(t - first - i * step) <= slack for i, t in enumerate(times))  # type: ignore[operator]
+            and all(abs(b - a - step) <= min(2 * slack, 0.75 * step) for a, b in itertools.pairwise(times)))  # type: ignore[operator]
 
 
 def _changes(gray: np.ndarray) -> np.ndarray:
@@ -174,10 +177,12 @@ def find(gray: np.ndarray) -> tuple[list[Cut], list[NotCut]]:
         else:
             runs.append([i])
     cuts, not_cuts = [], []
+    before: int | None = None  # where the sharp change before this one started
     for run in runs:
         c, e = run[0], run[-1]  # frames c..e each changed sharply from the one before
         change = float(d[c:e + 1].max())
         if len(run) > LONG:
+            before = c
             held = _typical(np.r_[d[max(1, c - NEIGHBOURS):c], d[e + 1:e + 1 + NEIGHBOURS]])[1] == HELD_RATIO
             if held or all(_tones(gray[c - 1], gray[k]) >= SAME_TONES for k in range(c, min(e + 2, n))):
                 not_cuts.append(NotCut(c, "move"))
@@ -188,11 +193,12 @@ def find(gray: np.ndarray) -> tuple[list[Cut], list[NotCut]]:
         # the picture before comes back within a few frames (this run is where the flash starts) ...
         flash = any(e + k < n and (x := _diff(gray[c - 1], gray[e + k])) < back and x <= SAME
                     for k in range(1, FLASH_FRAMES + 1))
-        # ... or the picture after is one shown just before the flash (this run is where it ends); the picture
-        # before a flash of FLASH_FRAMES frames is one frame further back
-        after = gray[min(e + 1, n - 1)]
-        flash = flash or any(c - k >= 0 and (y := _diff(gray[c - k], after)) < back and y <= SAME
-                             for k in range(1, FLASH_FRAMES + 2))
+        # ... or this run is where a flash ends: a sharp change started it a few frames ago, and the picture after
+        # is the one before that change (not just any picture seen lately: a ramp into a flash is still a cut)
+        if not flash and before is not None and c - before <= FLASH_FRAMES:
+            y = _diff(gray[before - 1], gray[min(e + 1, n - 1)])
+            flash = y < back and y <= SAME
+        before = c
         if flash:
             not_cuts.append(NotCut(c, "flash"))
             continue

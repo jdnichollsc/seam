@@ -86,6 +86,10 @@ def test_steady_times():
         dropped = [round(i * den / num, 3) for i in range(600) if i != 300]
         assert cuts.steady(dropped, num / den, 0.001) is False
     assert cuts.steady([i / 29.97 for i in range(3000)], 30.0) is False  # not the rate it states: frames drift
+    coarse = [round(0.0049 + i * 1001 / 60000, 2) for i in range(600)]
+    assert cuts.steady(coarse, 60000 / 1001, 0.01) is True
+    coarse[10] = coarse[9]  # two frames at one time
+    assert cuts.steady(coarse, 60000 / 1001, 0.01) is False
     assert cuts.nearest_rate(29.9) == "30000/1001" and cuts.nearest_rate(24.2) == "24"
 
 
@@ -130,6 +134,11 @@ def test_a_flash_of_up_to_four_frames_leaves_no_cut_on_the_way_back(length: int)
 
 def test_a_flash_that_returns_on_the_last_frame_is_not_a_cut():
     assert cuts.find(_flat((30, 30), (250, 2), (30, 1)))[0] == []
+
+
+def test_a_ramp_into_a_flash_does_not_hide_the_cut_under_it():
+    levels = [(0, 30), *[(v, 1) for v in (9, 18, 27, 36, 45, 54)], (255, 1), (18, 30)]  # 18 was seen 5 frames before
+    assert [c.frame for c in cuts.find(_flat(*levels))[0]] == [36]
 
 
 def test_a_flash_that_settles_on_another_picture_is_a_cut():
