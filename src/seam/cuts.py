@@ -5,7 +5,7 @@ a large change far above the change around it, a soft cut (a jump cut or punch-i
 that stands alone. Seam's own rules for what comes and goes around a cut:
 
 - Two pictures closer than SAME are the same picture: SAME is the smallest change that can be a cut.
-- A flash lasts FLASH_FRAMES frames at most.
+- A flash lasts less than the shortest shot: 4 frames at 24 fps, 11 at 60 (`flash_frames`).
 - Changes of SAME or more that also change the picture's tones, at most a flash apart, are taken together (a
   picture that keeps its tones while it changes is moving, and does not link them). Of these, the ones up to the
   last frame that still shows the picture before them, and the ones after the first frame that then shows the
@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import math
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,7 +48,8 @@ MOVING, BURSTS, HELD_SHARE = 0.5, 4, (0.25, 0.6)  # animation on twos: >= 4 burs
 # moving (the lower bound is Seam's: two flashes near a cut are 4 bursts too, and hid the cut)
 LONG = 3  # a run of changing frames longer than this is a whip or a dissolve, judged as a whole
 SAME_TONES = 0.8  # a long run whose tones stay this close to the picture before is the camera moving
-FLASH_FRAMES = 4  # frames a flash can last: sharp changes this close together are one event
+FLASH_FRAMES = 4  # frames a flash can last at 24 fps (`flash_frames` for another rate): sharp changes this close
+# together are one event
 SAME = SOFT[0]  # two pictures closer than this are the same picture: no smaller change can be a cut
 EXPLAINED = 0.4  # a move: the frame before, shifted or zoomed, comes within this share of the change
 IN_MOTION = 0.15  # a move: the frames either side already change by this share of the change (0.3 in the original
@@ -170,7 +172,13 @@ def _spread(picture: np.ndarray) -> np.ndarray:
     return np.bincount(low, 1 - (at - low), 16) + np.bincount(np.minimum(low + 1, 15), at - low, 16)
 
 
-def _transient(gray: np.ndarray, d: np.ndarray) -> np.ndarray:
+def flash_frames(fps: float, shortest: float) -> int:
+    """The most frames a flash can last at `fps`: one fewer than the shortest shot (`shortest` seconds) takes, so a
+    picture shown for less than a shot is a flash at any frame rate (4 frames at 24 fps, 5 at 30, 11 at 60)."""
+    return max(1, math.ceil(shortest * fps - 1e-6) - 1)
+
+
+def _transient(gray: np.ndarray, d: np.ndarray, flash: int) -> np.ndarray:
     """The changes that are a flash, a glitch or a strobe rather than a change of picture. Changes of SAME or more
     that also change the picture's tones (a picture that keeps its tones while it changes is moving), at most a
     flash apart, are taken together, with the picture before them and the picture they end on: the ones up to the
@@ -180,10 +188,10 @@ def _transient(gray: np.ndarray, d: np.ndarray) -> np.ndarray:
     gone = np.zeros(n, bool)
     sharp = [j for j in np.flatnonzero(d >= SAME).tolist() if _tones(gray[j - 1], gray[j]) < SAME_TONES]
     group: list[int] = []
-    for j in [*sharp, n + FLASH_FRAMES + 1]:  # the last one closes the group before it
-        if group and j - group[-1] > FLASH_FRAMES:
+    for j in [*sharp, n + flash + 1]:  # the last one closes the group before it
+        if group and j - group[-1] > flash:
             c, e = group[0], group[-1]
-            old = max((f for f in range(c, min(e + FLASH_FRAMES, n - 1) + 1) if _diff(gray[c - 1], gray[f]) < SAME), default=c - 1)
+            old = max((f for f in range(c, min(e + flash, n - 1) + 1) if _diff(gray[c - 1], gray[f]) < SAME), default=c - 1)
             new = next((f for f in range(old + 1, e + 1) if _diff(gray[e], gray[f]) < SAME), e)
             for f in group:
                 gone[f] = f <= old or f > new
@@ -205,11 +213,12 @@ class NotCut:
     kind: str  # "flash" or "move"
 
 
-def find(gray: np.ndarray) -> tuple[list[Cut], list[NotCut]]:
-    """The cuts in a run of small gray frames, and the large changes that are not cuts."""
+def find(gray: np.ndarray, flash: int = FLASH_FRAMES) -> tuple[list[Cut], list[NotCut]]:
+    """The cuts in a run of small gray frames, and the large changes that are not cuts. `flash`: the most frames a
+    flash lasts at the video's frame rate (`flash_frames`)."""
     n = len(gray)
     d = _changes(gray)
-    gone = _transient(gray, d)
+    gone = _transient(gray, d, flash)
     quiet = np.where(gone, 0.0, d)  # what came and went is not motion: the rest is measured against this
     hits = []
     for i in np.flatnonzero((d >= SAME) & ~gone).tolist():
@@ -222,12 +231,12 @@ def find(gray: np.ndarray) -> tuple[list[Cut], list[NotCut]]:
             hits.append(i)
     events: list[list[int]] = []  # sharp changes at most a flash apart are one event: one cut at most
     for i in hits:
-        if events and i - events[-1][-1] <= FLASH_FRAMES:
+        if events and i - events[-1][-1] <= flash:
             events[-1].append(i)
         else:
             events.append([i])
     flashes = np.flatnonzero(gone).tolist()
-    not_cuts = [NotCut(j, "flash") for k, j in enumerate(flashes) if not k or j - flashes[k - 1] > FLASH_FRAMES]
+    not_cuts = [NotCut(j, "flash") for k, j in enumerate(flashes) if not k or j - flashes[k - 1] > flash]
     cuts = []
     for hit in events:
         c, e = hit[0], hit[-1]
@@ -243,7 +252,7 @@ def find(gray: np.ndarray) -> tuple[list[Cut], list[NotCut]]:
             if move:
                 not_cuts.append(NotCut(c, "move"))
                 continue
-        if any(_diff(before, gray[k]) < SAME for k in range(e, min(e + FLASH_FRAMES, n - 1) + 1)):
+        if any(_diff(before, gray[k]) < SAME for k in range(e, min(e + flash, n - 1) + 1)):
             not_cuts.append(NotCut(c, "flash"))  # it leaves the picture that was there before it
             continue
         # one cut, after the last frame of the event that still shows the picture before (a glitch longer than a

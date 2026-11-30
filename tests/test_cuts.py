@@ -356,3 +356,23 @@ def test_a_whip_keeps_its_tones_when_the_exposure_moves_a_level(dark: tuple[int,
     gray = np.stack([stripes(s, dark[0] if i < 22 else dark[1]) for i, s in enumerate(shifts)])
     found, not_cuts = cuts.find(gray)
     assert found == [] and [(n.frame, n.kind) for n in not_cuts] == [(20, "move")]
+
+
+# -- the length of a flash -----------------------------------------------------------------------
+def test_a_flash_lasts_less_than_the_shortest_shot_at_any_rate():
+    assert [cuts.flash_frames(fps, 0.2) for fps in (12, 24, 25, 30, 50, 60)] == [2, 4, 4, 5, 9, 11]
+    assert cuts.flash_frames(24000 / 1001, 0.2) == 4 and cuts.flash_frames(60000 / 1001, 0.2) == 11
+
+
+@pytest.mark.parametrize("fps", [24, 30, 50, 60])
+def test_a_tenth_of_a_second_of_white_is_a_flash_at_any_rate(tmp_path: Path, fps: int):
+    """A tenth of a second of white in a gray shot is one shot; three tenths of it is a shot of its own."""
+    def clip(name: str, white: int) -> Path:
+        gray = f"color=c=0x1e1e1e:s=160x96:r={fps}:d=2"
+        _ffmpeg("-f", "lavfi", "-i", gray, "-f", "lavfi", "-i", f"color=c=0xfafafa:s=160x96:r={fps}:d={white / fps}",
+                "-f", "lavfi", "-i", gray, "-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1:a=0",
+                "-pix_fmt", "yuv420p", str(tmp_path / name))
+        return tmp_path / name
+
+    assert len(remake.analyze(clip("flash.mp4", round(0.1 * fps)))["shots"]) == 1
+    assert len(remake.analyze(clip("insert.mp4", round(0.3 * fps)))["shots"]) == 3

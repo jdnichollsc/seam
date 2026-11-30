@@ -24,7 +24,7 @@ def cut_times(video: Path, frames: cuts.Frames | None = None) -> list[float]:
     and camera moves left out). A dissolve or a slow transition is not a cut here; the draft is for the user to
     correct."""
     f = frames or cuts.read(video)
-    return [c.frame / f.fps for c in cuts.find(f.gray)[0]]
+    return [c.frame / f.fps for c in cuts.find(f.gray, cuts.flash_frames(f.fps, SHORTEST))[0]]
 
 
 VFR = ("this video has a variable frame rate; convert it to a constant rate first, for example: "
