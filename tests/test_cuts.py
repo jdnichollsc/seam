@@ -237,40 +237,99 @@ def test_a_cut_followed_at_once_by_a_flash_keeps_the_cut():
     assert [c.frame for c in found] == [30]
 
 
-def test_random_shots_and_flashes_give_one_cut_per_change_of_shot():
-    """Flat shots of 14-52 frames at levels at least 40 apart, with a flash of 1-4 frames inside some, on some of
-    their cuts and close to the end (three or more flashes within half a second of a cut are out of reach: they
-    read as animation on twos): a cut for every change of shot, on it or within the flash that covers it,
-    and no other."""
+SHOTS, FLASHES = (20, 70, 120, 170), (0, 45, 95, 145, 220, 255)  # every flash is 25 levels or more from every shot
+
+
+def _disturbance(rng: np.random.Generator, shot: int, on_cut: bool = False) -> list[tuple[int, int]]:
+    """Frames that are not the shot: a flash (one picture, up to 4 frames), a glitch (2-4 pictures, or 5-6, longer
+    than a flash; a frame each) or, inside a shot only, a strobe (a flash that alternates with the shot)."""
+    kind = str(rng.choice(["flash", "glitch", "long glitch", "strobe"], p=[0.6, 0.3, 0.1, 0] if on_cut else [0.45, 0.25, 0.1, 0.2]))
+    if kind == "flash":
+        return [(int(rng.choice(FLASHES)), int(rng.integers(1, 5)))]
+    if kind != "strobe":
+        pictures = int(rng.integers(5, 7)) if kind == "long glitch" else int(rng.integers(2, 5))
+        return [(int(v), 1) for v in rng.choice(FLASHES, pictures, replace=False)]
+    flash, out = int(rng.choice(FLASHES)), []
+    for _ in range(int(rng.integers(2, 5))):
+        out += [(flash, int(rng.integers(1, 3))), (shot, int(rng.integers(1, 3)))]
+    return out[:-1]  # ends on the flash: the shot comes back after it
+
+
+def test_random_shots_with_flashes_glitches_and_strobes_give_one_cut_per_change_of_shot():
+    """Flat shots, each held for 5-30 frames and then disturbed up to three times (a frame or more of the shot after
+    each), with something on four cuts in ten: one cut per change of shot, where the old picture stops, and no
+    other. The one exception is the original rules': where half or more of the frames within NEIGHBOURS of a cut
+    change, it is measured against those changes and can land on a later frame of its own glitch."""
     rng = np.random.default_rng(7)
-    for _ in range(400):
-        parts: list[tuple[float, int]] = []
-        boundaries: list[tuple[int, int]] = []  # frames a cut may be reported in, per change of shot
-        level, at = float(rng.choice([20, 70, 120, 170])), 0
-
-        def flash(shot: float, parts: list[tuple[float, int]] = parts) -> int:
-            n = int(rng.integers(1, 5))
-            parts.append((float(rng.choice([v for v in (0, 128, 255) if abs(v - shot) >= 100])), n))
-            return n
-
-        for shot in range(int(rng.integers(1, 6))):
+    for _ in range(600):
+        parts: list[tuple[int, int]] = []
+        want: list[int] = []
+        level = int(rng.choice(SHOTS))
+        for shot in range(int(rng.integers(2, 6))):
             if shot:
-                new = float(rng.choice([v for v in (20, 70, 120, 170) if v != level]))
-                start = at
-                if rng.random() < 0.3:  # a flash on the cut
-                    at += flash(max(level, new) if abs(max(level, new) - 128) >= 100 else min(level, new))
-                boundaries.append((start, at))
-                level = new
-            length = int(rng.integers(14, 41))
-            parts.append((level, length))
-            at += length
-            for _ in range(int(rng.integers(0, 2))):  # a flash inside the shot, then at least a frame of it
-                at += flash(level)
-                gap = int(rng.integers(1, 12))
-                parts.append((level, gap))
-                at += gap
-        found = [c.frame for c in cuts.find(_flat(*parts))[0]]
-        assert len(found) == len(boundaries) and all(a <= f <= b for f, (a, b) in zip(found, boundaries)), (parts, found)
+                level = int(rng.choice([v for v in SHOTS if v != level]))
+                want.append(sum(n for _, n in parts))  # the old picture stops here, whatever is on the cut
+                if rng.random() < 0.4:
+                    parts += _disturbance(rng, level, on_cut=True)
+            parts.append((level, int(rng.integers(5, 31))))  # the shot, held for longer than a flash
+            for _ in range(int(rng.integers(0, 4))):
+                parts += [*_disturbance(rng, level), (level, int(rng.integers(1, 11)))]
+        gray = _flat(*parts)
+        changes = np.flatnonzero(np.diff(gray[:, 0, 0].astype(int))) + 1
+        got = [c.frame for c in cuts.find(gray)[0]]
+        assert len(got) == len(want), (parts, want, got)
+        for g, w in zip(got, want):
+            crowded = int(((changes != w) & (abs(changes - w) <= cuts.NEIGHBOURS)).sum()) >= cuts.NEIGHBOURS
+            assert g == w or (crowded and w < g <= w + 6), (parts, want, got)
+
+
+# -- what comes and goes -------------------------------------------------------------------------
+def test_a_cut_after_a_strobe_is_where_the_old_picture_was_last_seen():
+    found, not_cuts = cuts.find(_flat((30, 30), (250, 2), (100, 1), (250, 1), (100, 1), (30, 1), (120, 30)))
+    assert [c.frame for c in found] == [36] and [(n.frame, n.kind) for n in not_cuts] == [(30, "flash")]
+
+
+def test_what_a_flash_leaves_is_judged_like_any_other_change():
+    assert cuts.find(_flat((30, 30), (250, 1), (38, 30)))[0] == []  # 8 levels on: under the smallest cut
+    assert [c.frame for c in cuts.find(_flat((30, 30), (250, 1), (41, 30)))[0]] == [30]  # 11 levels on: a cut
+
+
+@pytest.mark.parametrize("end", [33, 36, 40, 41, 42, 43, 46, 47, 48, 49, 52])
+def test_a_flicker_is_judged_by_what_it_leaves_not_by_where_a_tone_ends(end: int):
+    found = cuts.find(_flat((32, 30), (47, 1), (32, 1), (47, 1), (32, 1), (47, 1), (end, 30)))[0]
+    assert [c.frame for c in found] == ([] if end - 32 < 10 else [34])
+
+
+@pytest.mark.parametrize(("parts", "cut"), [  # flashes a few frames before and after a plain cut, found by search
+    ([(70, 20), (255, 2), (70, 3), (255, 3), (70, 3), (170, 1), (0, 4), (170, 5), (0, 4), (170, 22)], 31),
+    ([(20, 20), (255, 2), (20, 1), (255, 3), (20, 4), (120, 3), (255, 4), (120, 2), (255, 3), (120, 24)], 30),
+    ([(20, 20), (255, 1), (20, 4), (255, 2), (20, 3), (255, 4), (20, 5), (120, 23)], 39),
+    ([(70, 20), (255, 2), (70, 4), (255, 4), (70, 1), (255, 3), (70, 2), (170, 21)], 36),
+])
+def test_flashes_next_to_a_cut_neither_hide_it_nor_move_it(parts: list[tuple[int, int]], cut: int):
+    assert [c.frame for c in cuts.find(_flat(*parts))[0]] == [cut]
+
+
+def test_a_strobe_with_a_cut_inside_it_gives_that_cut():
+    parts = [(20, 30)] + [(255, 2), (20, 2)] * 3 + [(255, 2), (120, 2)] * 3 + [(120, 30)]
+    assert [c.frame for c in cuts.find(_flat(*parts))[0]] == [42]  # after the last frame of the old picture
+
+
+def test_a_glitch_before_a_cut_does_not_hide_it():
+    parts = [(120, 24), (255, 1), (0, 1), (95, 2), (120, 9), (45, 1), (255, 2), (95, 2), (145, 2), (120, 4), (170, 30)]
+    assert [c.frame for c in cuts.find(_flat(*parts))[0]] == [48]
+
+
+def test_a_cutaway_to_busy_footage_and_back_is_two_cuts():
+    """A dark picture that is still, a bright one that pans fast enough for every frame to change by SAME or more,
+    the dark one again: what lies between is a shot, not something that came and went."""
+    dark, bright = _texture(0, 60, 400) * 0.4, 150 + _texture(5, 60, 400) * 0.4
+    still = dark[10:46, 10:74]
+    for length in (12, 24):
+        busy = [bright[10:46, 10 + 5 * i:74 + 5 * i] for i in range(length)]
+        assert min(float(np.abs(a - b).mean()) for a, b in itertools.pairwise(busy)) >= cuts.SAME
+        gray = np.stack([still] * 30 + busy + [still] * 30).astype(np.uint8)
+        assert [c.frame for c in cuts.find(gray)[0]] == [30, 30 + length]
 
 
 # -- tones ---------------------------------------------------------------------------------------
