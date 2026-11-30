@@ -376,3 +376,20 @@ def test_a_tenth_of_a_second_of_white_is_a_flash_at_any_rate(tmp_path: Path, fps
 
     assert len(remake.analyze(clip("flash.mp4", round(0.1 * fps)))["shots"]) == 1
     assert len(remake.analyze(clip("insert.mp4", round(0.3 * fps)))["shots"]) == 3
+
+
+# -- a flash over a moving picture ---------------------------------------------------------------
+@pytest.mark.parametrize("speed", [1, 2])
+@pytest.mark.parametrize("flash", [1, 2, 3])
+def test_a_flash_over_a_moving_picture_is_not_a_cut_but_a_cut_under_it_is(speed: int, flash: int):
+    """A picture panned at a steady speed with white frames in the middle of the pan: no cut. The same pan with
+    the picture changed for another under the white frames: one cut."""
+    one, other = _texture(0, 60, 400), _texture(5, 60, 400)
+    pan = [one[10:46, 10 + speed * i:74 + speed * i] for i in range(60)]
+    over = np.stack(pan).astype(np.uint8)
+    over[30:30 + flash] = 250
+    found, not_cuts = cuts.find(over)
+    assert found == [] and [(n.frame, n.kind) for n in not_cuts] == [(30, "flash")]
+    white = [np.full((36, 64), 250.0)] * flash
+    under = np.stack(pan[:30] + white + [other[10:46, 10 + speed * i:74 + speed * i] for i in range(30)]).astype(np.uint8)
+    assert [c.frame for c in cuts.find(under)[0]] == [30]

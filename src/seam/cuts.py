@@ -12,15 +12,16 @@ that stands alone. Seam's own rules for what comes and goes around a cut:
   picture they end on, came and went (a flash, a glitch, a strobe): they are not cuts, and not motion either, so
   they neither hide a cut next to them nor read as animation on twos.
 - Of what is left, the changes that stand out (hard or soft) and are at most a flash apart are one event. It is
-  not a cut when it leaves the picture that was there before it, nor when it is the camera moving: a long run of
-  changing frames that keeps its gray tones (a whip), or a change that the frame before, shifted or zoomed,
-  explains while the picture was already moving (a jump in a pan).
+  not a cut when it leaves the picture that was there before it, as it was or as the camera's own movement left
+  it (the frame before, shifted or zoomed, explains the frame after while the picture was already moving: a jump
+  in a pan, a flash over one), nor when it is a long run of changing frames that keeps its gray tones (a whip).
   Otherwise it is one cut, after the last of its frames that still shows the picture before; at its first change
   when none does (a white frame between two shots starts the new one).
 
 Known limits: cuts less than a flash apart are one cut, and so are the cuts under a strobe that runs across
 several shots; a loop between two pictures is a strobe, and where it stops on the other picture is a cut; a
-flash over a picture that moves is a cut. From the original rules: a change is measured against the median change of the
+flash over a picture that moves further than the shift search reaches (a tenth of the frame) between the frames
+either side of it is a cut. From the original rules: a change is measured against the median change of the
 half second around it, so a cut into or out of footage that moves fast is missed when it does not stand four
 times above that motion, a cut whose own glitch and its neighbours' fill half of that half second can land on
 a later frame of the glitch, and a glitch whose pictures each last two frames reads as animation on twos.
@@ -241,19 +242,18 @@ def find(gray: np.ndarray, flash: int = FLASH_FRAMES) -> tuple[list[Cut], list[N
     for hit in events:
         c, e = hit[0], hit[-1]
         before = gray[c - 1]
-        if len(hit) == e - c + 1:  # every frame of it changes: the camera may be moving
-            if len(hit) > LONG:  # a whip, a dissolve
-                held = _typical(np.r_[quiet[max(1, c - NEIGHBOURS):c], quiet[e + 1:e + 1 + NEIGHBOURS]])[1] == HELD_RATIO
-                move = held or all(_tones(before, gray[k]) >= SAME_TONES for k in range(c, min(e + 2, n)))
-            else:  # a jump in a pan: the frame before, shifted or zoomed, is the frame after
-                change = float(d[hit].max())
-                move = (c >= 2 and e + 1 < n and min(quiet[c - 1], quiet[e + 1]) >= IN_MOTION * change
-                        and _moved(before, gray[e]) < EXPLAINED * change)
-            if move:
+        if len(hit) > LONG and len(hit) == e - c + 1:  # a long run in which every frame changes: a whip, a dissolve
+            held = _typical(np.r_[quiet[max(1, c - NEIGHBOURS):c], quiet[e + 1:e + 1 + NEIGHBOURS]])[1] == HELD_RATIO
+            if held or all(_tones(before, gray[k]) >= SAME_TONES for k in range(c, min(e + 2, n))):
                 not_cuts.append(NotCut(c, "move"))
                 continue
-        if any(_diff(before, gray[k]) < SAME for k in range(e, min(e + flash, n - 1) + 1)):
-            not_cuts.append(NotCut(c, "flash"))  # it leaves the picture that was there before it
+        # what it leaves: the frame closest to the one before, from its last change to a flash's length after
+        after = min((gray[k] for k in range(e, min(e + flash, n - 1) + 1)), key=lambda g: _diff(before, g))
+        net = _diff(before, after)
+        moving = c >= 2 and e + 1 < n and min(quiet[c - 1], quiet[e + 1]) >= IN_MOTION * net
+        if net < SAME or (moving and _moved(before, after) < EXPLAINED * net):
+            # the same picture, as it was or as the camera's own movement left it (a jump in a pan, a flash over one)
+            not_cuts.append(NotCut(c, "move" if len(hit) == 1 and net >= SAME else "flash"))
             continue
         # one cut, after the last frame of the event that still shows the picture before (a glitch longer than a
         # flash, then the shot for a frame or two, then the cut)
