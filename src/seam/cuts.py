@@ -143,9 +143,16 @@ def _moved(before: np.ndarray, after: np.ndarray) -> float:
 
 
 def _tones(a: np.ndarray, b: np.ndarray) -> float:
-    ha = np.bincount((np.clip(a, 0, 255).astype(np.uint8) >> 4).ravel(), minlength=16)
-    hb = np.bincount((np.clip(b, 0, 255).astype(np.uint8) >> 4).ravel(), minlength=16)
-    return float(np.minimum(ha, hb).sum()) / a.size
+    """The share of their gray tones two pictures have in common (0-1), over sixteen tones. A pixel between two
+    tones counts for both in proportion, so one gray level moves a sixteenth of a pixel from a tone to the next,
+    never a whole pixel across an edge."""
+    return float(np.minimum(_spread(a), _spread(b)).sum()) / a.size
+
+
+def _spread(picture: np.ndarray) -> np.ndarray:
+    at = np.clip(picture.astype(np.float32).ravel() / 16 - 0.5, 0, 15)  # where a pixel sits among the tones' centres
+    low = np.floor(at).astype(int)
+    return np.bincount(low, 1 - (at - low), 16) + np.bincount(np.minimum(low + 1, 15), at - low, 16)
 
 
 @dataclass(frozen=True)

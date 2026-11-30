@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import subprocess
 from pathlib import Path
 
@@ -270,3 +271,29 @@ def test_random_shots_and_flashes_give_one_cut_per_change_of_shot():
                 at += gap
         found = [c.frame for c in cuts.find(_flat(*parts))[0]]
         assert len(found) == len(boundaries) and all(a <= f <= b for f, (a, b) in zip(found, boundaries)), (parts, found)
+
+
+# -- tones ---------------------------------------------------------------------------------------
+def _plain(level: int) -> np.ndarray:
+    return np.full((36, 64), level, np.uint8)
+
+
+def test_tones_have_no_edges():
+    shared = [cuts._tones(_plain(100), _plain(100 + k)) for k in range(40)]
+    assert shared[0] == pytest.approx(1.0) and shared[-1] == pytest.approx(0.0)
+    assert all(-1e-6 <= a - b <= 1 / 16 + 1e-6 for a, b in itertools.pairwise(shared))  # a level moves a sixteenth
+    assert cuts._tones(_plain(47), _plain(48)) > 0.9  # either side of what was the edge between two tones
+    assert shared[3] >= cuts.SAME_TONES > shared[4]
+
+
+@pytest.mark.parametrize("dark", [(46, 47), (47, 48), (48, 49)])
+def test_a_whip_keeps_its_tones_when_the_exposure_moves_a_level(dark: tuple[int, int]):
+    """Stripes panned 3 px a frame for 5 frames, their dark half one level brighter from the third frame on: the
+    same scene moving, whether or not that level crosses from one tone to the next."""
+    def stripes(shift: int, level: int) -> np.ndarray:
+        return np.tile(np.where((np.arange(64) + shift) % 16 < 8, level, 200).astype(np.uint8), (36, 1))
+
+    shifts = [0] * 20 + [3, 6, 9, 12, 15] + [15] * 20
+    gray = np.stack([stripes(s, dark[0] if i < 22 else dark[1]) for i, s in enumerate(shifts)])
+    found, not_cuts = cuts.find(gray)
+    assert found == [] and [(n.frame, n.kind) for n in not_cuts] == [(20, "move")]
