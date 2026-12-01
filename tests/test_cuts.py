@@ -393,3 +393,51 @@ def test_a_flash_over_a_moving_picture_is_not_a_cut_but_a_cut_under_it_is(speed:
     white = [np.full((36, 64), 250.0)] * flash
     under = np.stack(pan[:30] + white + [other[10:46, 10 + speed * i:74 + speed * i] for i in range(30)]).astype(np.uint8)
     assert [c.frame for c in cuts.find(under)[0]] == [30]
+
+
+# -- found in review of the four fixes -----------------------------------------------------------
+@pytest.mark.parametrize("parts", [[(0, 1), (10, 1)], [(0, 2), (10, 2)], [(255, 1), (245, 1)], [(0, 1), (11, 1)]])
+def test_a_flash_of_two_pictures_with_the_same_tones_is_not_a_cut(parts: list[tuple[int, int]]):
+    """The change between the two pictures of the flash keeps its tones: it came and went with the rest."""
+    assert cuts.find(_flat((100, 30), *parts, (100, 30)))[0] == []
+
+
+def _stripes(low: int, high: int, shift: int) -> np.ndarray:
+    return np.tile(np.where((np.arange(64) + shift) % 16 < 8, low, high).astype(np.uint8), (36, 1))
+
+
+@pytest.mark.parametrize("flash", [4, 9, 11])
+@pytest.mark.parametrize("middle", [12, 16, 24])
+def test_camera_moves_do_not_join_the_two_cuts_of_a_cutaway(flash: int, middle: int):
+    """A pan, a cut, a shot with a pan of its own, a cut back: the pans are within a flash of the cuts at 50 and
+    60 fps, and joined them into one event that left the picture it started on."""
+    pan = (3, 6, 9, 12, 15)
+    one = [_stripes(48, 200, 0)] * 30 + [_stripes(48, 200, s) for s in pan] + [_stripes(48, 200, 15)] * 5
+    other = [_stripes(20, 100, 0)] * (middle - 10) + [_stripes(20, 100, s) for s in pan] + [_stripes(20, 100, 15)] * 5
+    found = cuts.find(np.stack(one + other + [_stripes(48, 200, 0)] * 60), flash)[0]
+    assert [c.frame for c in found] == [40, 40 + middle]
+
+
+def _wide(shift: float) -> np.ndarray:
+    """Stripes 16 px wide, shifted by a fraction of a pixel."""
+    x = (np.arange(64) + shift) % 32
+    low = np.floor(x)
+    level = lambda k: np.where(k % 32 < 16, 40.0, 160.0)
+    return np.tile(np.rint((1 - (x - low)) * level(low) + (x - low) * level(low + 1)).astype(np.uint8), (36, 1))
+
+
+def test_a_pan_that_speeds_up_for_two_frames_is_not_a_cut():
+    """What two frames of a jump leave is twice what either changes: the pan around it is measured against one."""
+    speed = [0.5] * 30 + [2, 2] + [0.5] * 38
+    assert cuts.find(np.stack([_wide(s) for s in np.cumsum(speed)]))[0] == []
+
+
+def test_a_cut_between_two_moving_shots_is_kept_when_the_second_comes_close_to_the_first():
+    """The second shot pans the other way and, four frames on, is nearly where the first one was: what the cut is
+    compared with is the frame it lands on, not the closest one after."""
+    second = []
+    for i in range(40):
+        frame = _wide(43 - 3 * i)
+        frame[:, 24:32] += 20
+        second.append(frame)
+    assert [c.frame for c in cuts.find(np.stack([_wide(i) for i in range(30)] + second))[0]] == [30]
