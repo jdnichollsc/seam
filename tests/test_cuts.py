@@ -526,3 +526,23 @@ def test_a_pan_between_two_held_pictures_is_not_a_hand_off(fps: int, speed: floa
     xs = [10.0] * (2 * fps) + [10 + step * i for i in range(4 * fps)] + [10 + step * 4 * fps] * (2 * fps)
     pan = np.rint(np.stack([_view(wide, x) for x in xs])).astype(np.uint8)
     assert cuts.handoffs(pan, fps, 0.2) == ([], [], [])
+
+
+def test_a_cut_back_to_a_view_the_moving_shot_passed_is_a_cut() -> None:
+    """Found in review: the cut lands on the picture of a quarter second before it. Nothing burst: not a flare."""
+    clip = np.stack([_wide(i) for i in range(30)] + [_wide(23)] * 40)
+    found, gradual, not_cuts = cuts.handoffs(clip, 24, 0.2)
+    assert [c.frame for c in found] == [30] and not gradual and not not_cuts
+
+
+@pytest.mark.parametrize("fps", [24, 30, 60])
+@pytest.mark.parametrize("speed", [0.25, 0.5, 1, 2])
+def test_a_pan_over_a_soft_picture_is_not_a_hand_off(fps: int, speed: float) -> None:
+    """Found in review: a picture without fine detail changes too little in a frame or two to follow the camera,
+    and a slow move over it looks like a mix of its two ends."""
+    ys, xs = np.mgrid[0:61, 0:200]
+    soft = np.rint(128 + 36 * np.sin(xs / 20) + 32 * np.sin(xs / 55) + 24 * np.sin(xs / 95 + ys / 7))
+    step = speed * 24 / fps
+    at = [0.0] * (2 * fps) + [step * i for i in range(4 * fps)] + [step * 4 * fps] * (2 * fps)
+    pan = np.stack([_view(soft, x) for x in at]).astype(np.uint8)
+    assert cuts.handoffs(pan, fps, 0.2) == ([], [], [])
