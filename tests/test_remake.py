@@ -51,6 +51,25 @@ def test_a_flash_of_one_frame_is_not_a_shot(tmp_path: Path) -> None:
     assert b > 80 and r < 40 and g < 40  # the second shot's still is its own picture (navy), not the white flash
 
 
+def test_a_dissolve_ends_one_shot_and_starts_the_next_and_the_draft_says_so(tmp_path: Path) -> None:
+    try:
+        media._ensure_ffmpeg()
+    except RuntimeError:
+        pytest.skip("ffmpeg not installed")
+    video = tmp_path / "dissolve.mp4"  # colour bars for 2 s, a 1 s dissolve, a colour chart for 2 s
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"smptebars=s=320x180:r={FPS}:d=3", "-f", "lavfi", "-i",
+                    f"rgbtestsrc=s=320x180:r={FPS}:d=3", "-filter_complex", "xfade=transition=fade:duration=1:offset=2",
+                    "-pix_fmt", "yuv420p", str(video)], check=True)
+    found = remake.analyze(video)
+    (one, other), (gone,) = found["shots"], found["handoffs"]
+    assert gone["kind"] == "dissolve" and abs(gone["start"] - 2.0) <= 0.13 and abs(gone["end"] - 3.0) <= 0.13
+    assert (one["start"], one["end"], other["start"]) == (0.0, gone["start"], gone["end"]) and other["end"] == 5.0
+    assert one["start"] < one["still"] < one["end"] and other["start"] < other["still"] < other["end"]
+    d = remake.draft(video, found["shots"], tmp_path / "work", handoffs=found["handoffs"])
+    assert [s["preset"] for s in d["segments"]] == ["cut"] and d["handoffs"] == found["handoffs"]
+    assert any(n.startswith("a dissolve of ") and "between shots 1 and 2" in n for n in d["notes"])
+
+
 def test_draft_is_a_sequence_the_engine_accepts(tmp_path: Path) -> None:
     video = _video(tmp_path / "ref.mp4", [2.0, 12.0, 0.25, 3.0])
     shots = remake.analyze(video)["shots"]

@@ -408,6 +408,14 @@ def handoffs(gray: np.ndarray, fps: float, shortest: float) -> tuple[list[Cut], 
     return kept, spans(gray, fps, [c.frame for c in kept], flash + 1), sorted(not_cuts, key=lambda x: x.frame)
 
 
+def stillest(gray: np.ndarray, start: int, end: int) -> int:
+    """The frame of `start`..`end` (excluded) that changes least from the one before it and the one after."""
+    if end - start < 3:
+        return start
+    d = [_diff(gray[i - 1], gray[i]) for i in range(start + 1, end)]  # d[j]: the change into frame start + 1 + j
+    return min(range(start + 1, end - 1), key=lambda f: d[f - start - 1] + d[f - start])
+
+
 def nearest_rate(fps: float) -> str:
     """The standard frame rate closest to `fps`, as ffmpeg writes it."""
     rates = {"24000/1001": 24000 / 1001, "24": 24.0, "25": 25.0, "30000/1001": 30000 / 1001, "30": 30.0, "50": 50.0,
