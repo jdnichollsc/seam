@@ -441,3 +441,66 @@ def test_a_cut_between_two_moving_shots_is_kept_when_the_second_comes_close_to_t
         frame[:, 24:32] += 20
         second.append(frame)
     assert [c.frame for c in cuts.find(np.stack([_wide(i) for i in range(30)] + second))[0]] == [30]
+
+
+# -- gradual hand-offs ---------------------------------------------------------------------------
+def _view(picture: np.ndarray, x: float = 10, zoom: float = 1.0) -> np.ndarray:
+    """A 64x36 window of a wide picture, `x` pixels in, zoomed about its centre."""
+    ys = np.clip(np.rint(30 + (np.arange(36) - 17.5) / zoom), 0, picture.shape[0] - 1).astype(int)
+    xs = np.clip(np.rint(x + 32 + (np.arange(64) - 31.5) / zoom), 0, picture.shape[1] - 1).astype(int)
+    return picture[np.ix_(ys, xs)].astype(np.float32)
+
+
+def _dissolve(one: np.ndarray, other: np.ndarray, hold: int, length: int) -> np.ndarray:
+    mix = [(1 - t) * one + t * other for t in (np.arange(1, length + 1) / (length + 1))]
+    return np.rint(np.stack([one] * hold + mix + [other] * hold)).astype(np.uint8)
+
+
+@pytest.mark.parametrize("fps", [24, 30, 60])
+@pytest.mark.parametrize("seconds", [0.5, 1.0, 2.0, 4.0])
+def test_a_dissolve_is_a_hand_off_found_to_the_frame(fps: int, seconds: float):
+    one, other = _view(_texture(0, 60, 400)), _view(_texture(5, 60, 400))
+    length = round(seconds * fps)
+    found, spans, _ = cuts.handoffs(_dissolve(one, other, 2 * fps, length), fps, 0.2)
+    assert found == [] and [s.kind for s in spans] == ["dissolve"]
+    near = max(3, round(0.05 * length))  # the first and last frames of a slow one are the pictures themselves
+    assert abs(spans[0].start - 2 * fps) <= near and abs(spans[0].end - (2 * fps + length)) <= near
+
+
+def test_a_dissolve_between_two_pictures_close_in_tone_is_found():
+    one = _view(_texture(0, 60, 400))
+    other = np.clip(one[:, ::-1] + 40, 0, 255)
+    spans = cuts.handoffs(_dissolve(one, other, 48, 48), 24, 0.2)[1]
+    assert [s.kind for s in spans] == ["dissolve"]
+
+
+@pytest.mark.parametrize("fps", [24, 60])
+def test_a_pan_a_push_in_and_a_change_of_light_are_not_hand_offs(fps: int):
+    wide = _texture(0, 60, 400)
+    n = 6 * fps
+    pan = np.stack([_view(wide, 10 + 48 * i / fps) for i in range(n)])  # 2 px a frame at 24 fps
+    push = np.stack([_view(wide, 100, 1 + 0.5 * i / n) for i in range(n)])
+    light = np.stack([np.clip(_view(wide, 100) * (0.5 + i / n), 0, 255) for i in range(n)])
+    for name, clip in (("pan", pan), ("push-in", push), ("light", light)):
+        found, spans, _ = cuts.handoffs(np.rint(clip).astype(np.uint8), fps, 0.2)
+        assert (found, spans) == ([], []), name
+
+
+def test_a_cut_is_not_a_hand_off_and_a_hand_off_needs_a_picture_either_side():
+    one, other = _view(_texture(0, 60, 400)), _view(_texture(5, 60, 400))
+    cut = np.rint(np.stack([one] * 48 + [other] * 48)).astype(np.uint8)
+    found, spans, _ = cuts.handoffs(cut, 24, 0.2)
+    assert [c.frame for c in found] == [48] and spans == []
+    moving = np.stack([_view(_texture(0, 60, 400), 10 + 9 * i) for i in range(30)])  # footage, never still
+    opens = np.rint(np.concatenate([moving, np.stack([other] * 48)])).astype(np.uint8)
+    assert cuts.handoffs(opens, 24, 0.2)[1] == []
+
+
+def test_a_burst_of_light_the_picture_comes_back_from_is_neither_a_cut_nor_a_hand_off():
+    one = _view(_texture(0, 60, 400))
+    white = np.full_like(one, 245.0)
+    out = [(1 - t) * one + t * white for t in (0.3, 0.6, 0.9)]
+    back = [(1 - t) * white + t * one for t in np.linspace(0.05, 0.95, 16)]
+    clip = np.rint(np.stack([one] * 48 + out + [white] * 14 + back + [one] * 48)).astype(np.uint8)
+    found, spans, not_cuts = cuts.handoffs(clip, 24, 0.2)
+    assert (found, spans) == ([], []) and not_cuts

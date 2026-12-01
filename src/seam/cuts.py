@@ -150,11 +150,16 @@ def _median(values: np.ndarray) -> float:
     return float(np.sort(values)[len(values) // 2]) if len(values) else 0.0
 
 
-def _moved(before: np.ndarray, after: np.ndarray) -> float:
-    """The smallest mean change left when `before` is zoomed about its centre and shifted to best match `after`."""
+def _moved(before: np.ndarray, after: np.ndarray, coarse: bool = False) -> float:
+    """The smallest mean change left when `before` is zoomed about its centre and shifted to best match `after`.
+    `coarse`: searched at half the size, a twelfth of the work, for a test run on every stretch of a video."""
+    reach = SHIFTS
+    if coarse:
+        before, after = (x.astype(np.float32).reshape(x.shape[0] // 2, 2, x.shape[1] // 2, 2).mean(axis=(1, 3)) for x in (before, after))
+        reach = (SHIFTS[0] // 2, SHIFTS[1] // 2)
     h, w = before.shape
     cy, cx = (h - 1) / 2, (w - 1) / 2
-    dys, dxs = np.arange(-SHIFTS[1], SHIFTS[1] + 1), np.arange(-SHIFTS[0], SHIFTS[0] + 1)
+    dys, dxs = np.arange(-reach[1], reach[1] + 1), np.arange(-reach[0], reach[0] + 1)
     best = float("inf")
     for s in ZOOMS:
         ys = np.clip(np.floor(cy + (np.arange(h)[None, :] - cy - dys[:, None]) / s + 0.5), 0, h - 1).astype(int)  # (dy, h)
@@ -276,6 +281,131 @@ def find(gray: np.ndarray, flash: int = FLASH_FRAMES) -> tuple[list[Cut], list[N
             c = seen[-1] + 1
         cuts.append(Cut(c, e - c + 1, float(d[c:e + 1].max())))
     return cuts, sorted(not_cuts, key=lambda x: x.frame)
+
+
+STEADY_SECONDS = 0.5  # a picture that is still itself this much later is steady
+SPAN_SECONDS = 5.0  # a hand-off lasts this long at most: a longer stretch between two steady pictures is a shot
+FLARE_SECONDS = 2.0  # a burst of light the picture comes back from lasts this long at most
+JOIN_SECONDS = 1.0  # two hand-offs with less than this of steady picture between them are one (smoke that hangs)
+HANDOFF = 2 * SOFT[0]  # the pictures either side of a hand-off are this far apart: under it, something in the shot moved
+LIT = SOFT[0] / 2  # two pictures this close once brightness and contrast are taken out differ in light only
+EDGE = 3.0  # a hand-off starts at the first frame this far from the steady picture before it, and ends likewise
+BLEND = 0.25  # a dissolve: every frame of it is a mix of the two pictures to within this share of their difference
+
+
+@dataclass(frozen=True)
+class Span:
+    start: int  # the first frame of the hand-off
+    end: int  # the first frame after it
+    kind: str  # "dissolve" (every frame a mix of the two pictures) or "transition" (anything else)
+    change: float  # how far apart the pictures either side are
+
+
+def _alike(a: np.ndarray, b: np.ndarray) -> bool:
+    """The same picture: as it was, as the camera's own movement left it (a pan, a push-in), or lit differently."""
+    change = _diff(a, b)
+    return change < SAME or _lit(a, b) < LIT or _moved(a, b, coarse=True) < EXPLAINED * change
+
+
+def _lit(a: np.ndarray, b: np.ndarray) -> float:
+    """How far apart two pictures are once each one's brightness and contrast are taken out."""
+    x, y = a.astype(np.float32), b.astype(np.float32)
+    spread = (float(x.std()) + float(y.std())) / 2
+    if spread < 1.0:
+        return 0.0  # two flat pictures differ in brightness only
+    x, y = (x - x.mean()) / max(float(x.std()), 1.0), (y - y.mean()) / max(float(y.std()), 1.0)
+    return float(np.abs(x - y).mean()) * spread
+
+
+def _along(picture: np.ndarray, first: np.ndarray, step: np.ndarray) -> float:
+    """How far `picture` is on the way from `first` to `first + step`: 0 at one, 1 at the other."""
+    return float(((picture - first) * step).sum() / (step * step).sum())
+
+
+def spans(gray: np.ndarray, fps: float, cut_frames: list[int] | tuple[int, ...] = (), brief: int = FLASH_FRAMES + 1) -> list[Span]:
+    """The gradual hand-offs between the cuts: a stretch of at most SPAN_SECONDS with a steady picture either side
+    of it (the same picture half a second on; a pan or a push-in is steady in this sense), the two pictures
+    different. A shot's first and last frames count as steady when the picture holds for `brief` frames (the
+    shortest shot), so a hand-off that starts a moment after a cut, or after the video's first frame, is found.
+    Looked for only between two cuts, so a cut is never a hand-off."""
+    n = len(gray)
+    k = max(2, round(STEADY_SECONDS * fps))
+    stride = max(1, k // 3)
+    out: list[Span] = []
+    for a, b in itertools.pairwise([0, *cut_frames, n]):
+        if b - a <= 2 * brief:
+            continue
+        steady = np.zeros(n, bool)
+        for i in range(a, b - k, stride):
+            if _alike(gray[i], gray[i + k]):
+                steady[i:i + k + 1] = True
+        if _diff(gray[a], gray[a + brief - 1]) < SAME:
+            steady[a] = True
+        if _diff(gray[b - 1], gray[b - brief]) < SAME:
+            steady[b - 1] = True
+        at = (np.flatnonzero(steady[a:b]) + a).tolist()
+        gaps = [[p, q] for p, q in itertools.pairwise(at) if q - p >= 2]  # the last steady frame before, the first after
+        i = 0
+        while i < len(gaps) - 1:  # a picture that holds for a moment between two gaps
+            (p, q), (p2, q2) = gaps[i], gaps[i + 1]
+            if q2 - p <= FLARE_SECONDS * fps and _alike(gray[p], gray[q2]):
+                del gaps[i:i + 2]  # out to it and back: a flare, a burst of light
+            elif p2 - q < JOIN_SECONDS * fps and q2 - p <= SPAN_SECONDS * fps and not _alike(gray[p], gray[q2]):
+                gaps[i:i + 2] = [[p, q2]]  # on to a third picture: one hand-off (smoke that hangs for a moment)
+            else:
+                i += 1
+        seeds = [(p, q, False) for p, q in gaps]
+        runs = np.flatnonzero(np.diff(np.r_[False, steady[a:b], False].astype(np.int8))) + a
+        bounds = [(int(u), int(v) - 1) for u, v in zip(runs[::2], runs[1::2])]  # each steady stretch, first and last frame
+        seeds += [(u, v, True) for u, v in bounds if v - u > k]  # a dissolve too slow to leave a gap
+        for p, q, slow in sorted(seeds):
+            if _diff(gray[p], gray[q]) < HANDOFF or _alike(gray[p], gray[q]):
+                continue  # movement inside one shot, a flare that returns
+            first, last = p, q
+            lo = max([u for u, v in bounds if u <= p <= v] or [p])  # how far back the picture before is steady
+            hi = min([v for u, v in bounds if u <= q <= v] or [q])
+            while True:  # the steady frames next to the gap may be the hand-off's own first and last: step out of it
+                x, y = gray[p].astype(np.float32), gray[q].astype(np.float32)
+                step = y - x
+                if p - k >= lo and _along(gray[p - k], x, step) < -0.05:
+                    p -= k
+                elif q + k <= hi and _along(gray[q + k], x, step) > 1.05:
+                    q += k
+                else:
+                    break
+            change = _diff(gray[p], gray[q])
+            way = [_along(gray[f], x, step) for f in range(p, q + 1)]
+            start = p + max(i for i, t in enumerate(way) if t < 0.04) + 1  # after the last frame that is still the first
+            end = p + min(i for i in range(len(way)) if min(way[i:]) > 0.96)  # the first from which it is the second
+            mixed = max((float(np.abs(gray[f] - (x + min(max(way[f - p], 0.0), 1.0) * step)).mean()) for f in range(start, end)),
+                        default=change)
+            kind = "dissolve" if mixed < BLEND * change else "transition"
+            if kind == "transition":  # not a mix of the two: from where it leaves the first picture to where it is the second
+                if slow:
+                    continue
+                start = next(f for f in range(first + 1, last + 1) if _diff(gray[first], gray[f]) >= EDGE)
+                end = next(f for f in range(last - 1, first - 1, -1) if _diff(gray[last], gray[f]) >= EDGE) + 1
+            if end <= start or end - start > SPAN_SECONDS * fps or any(o.start < end and start < o.end for o in out):
+                continue
+            out.append(Span(start, end, kind, change))
+    return sorted(out, key=lambda o: o.start)
+
+
+def handoffs(gray: np.ndarray, fps: float, shortest: float) -> tuple[list[Cut], list[Span], list[NotCut]]:
+    """Where one shot hands off to the next: the cuts, the gradual hand-offs between them, and the large changes
+    that are neither. A cut that fades back, with no other cut on the way, to the picture before it within
+    FLARE_SECONDS is a flare (a burst of light that the picture comes back from), not a cut."""
+    flash = flash_frames(fps, shortest)
+    found, not_cuts = find(gray, flash)
+    reach = round(FLARE_SECONDS * fps)
+    kept: list[Cut] = []
+    for i, c in enumerate(found):
+        until = min(found[i + 1].frame if i + 1 < len(found) else len(gray), c.frame + reach + 1)
+        if any(_diff(gray[c.frame - 1], gray[f]) < SAME for f in range(c.frame + c.frames, until)):
+            not_cuts.append(NotCut(c.frame, "flare"))
+        else:
+            kept.append(c)
+    return kept, spans(gray, fps, [c.frame for c in kept], flash + 1), sorted(not_cuts, key=lambda x: x.frame)
 
 
 def nearest_rate(fps: float) -> str:
