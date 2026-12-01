@@ -312,7 +312,7 @@ def _lit(a: np.ndarray, b: np.ndarray) -> float:
     x, y = a.astype(np.float32), b.astype(np.float32)
     spread = (float(x.std()) + float(y.std())) / 2
     if spread < 1.0:
-        return 0.0  # two flat pictures differ in brightness only
+        return _diff(a, b)  # two flat pictures: nothing to tell a change of light from a change of picture
     x, y = (x - x.mean()) / max(float(x.std()), 1.0), (y - y.mean()) / max(float(y.std()), 1.0)
     return float(np.abs(x - y).mean()) * spread
 
@@ -324,20 +324,29 @@ def _along(picture: np.ndarray, first: np.ndarray, step: np.ndarray) -> float:
 
 def spans(gray: np.ndarray, fps: float, cut_frames: list[int] | tuple[int, ...] = (), brief: int = FLASH_FRAMES + 1) -> list[Span]:
     """The gradual hand-offs between the cuts: a stretch of at most SPAN_SECONDS with a steady picture either side
-    of it (the same picture half a second on; a pan or a push-in is steady in this sense), the two pictures
-    different. A shot's first and last frames count as steady when the picture holds for `brief` frames (the
+    of it (the same picture half a second on; a pan or a push-in, where the frame a moment later is this one
+    shifted or zoomed, is steady too), the two pictures different. A shot's first and last frames count as steady when the picture holds for `brief` frames (the
     shortest shot), so a hand-off that starts a moment after a cut, or after the video's first frame, is found.
     Looked for only between two cuts, so a cut is never a hand-off."""
     n = len(gray)
     k = max(2, round(STEADY_SECONDS * fps))
     stride = max(1, k // 3)
+    near = max(1, stride // 2)
     out: list[Span] = []
     for a, b in itertools.pairwise([0, *cut_frames, n]):
         if b - a <= 2 * brief:
             continue
         steady = np.zeros(n, bool)
         for i in range(a, b - k, stride):
-            if _alike(gray[i], gray[i + k]):
+            if _diff(gray[i], gray[i + k]) < SAME or _lit(gray[i], gray[i + k]) < LIT:
+                steady[i:i + k + 1] = True  # the same picture half a second on
+                continue
+            # it moves: steady when the camera's movement explains it (a pan, a push-in), over the next frames for
+            # one too fast to follow for half a second, over the half second for one too slow to see in a frame
+            step = _diff(gray[i], gray[i + near])
+            if step >= EDGE and _moved(gray[i], gray[i + near], coarse=True) < EXPLAINED * step:
+                steady[i:i + stride + 1] = True
+            elif _alike(gray[i], gray[i + k]):
                 steady[i:i + k + 1] = True
         if _diff(gray[a], gray[a + brief - 1]) < SAME:
             steady[a] = True
@@ -394,14 +403,20 @@ def spans(gray: np.ndarray, fps: float, cut_frames: list[int] | tuple[int, ...] 
 def handoffs(gray: np.ndarray, fps: float, shortest: float) -> tuple[list[Cut], list[Span], list[NotCut]]:
     """Where one shot hands off to the next: the cuts, the gradual hand-offs between them, and the large changes
     that are neither. A cut that fades back, with no other cut on the way, to the picture before it within
-    FLARE_SECONDS is a flare (a burst of light that the picture comes back from), not a cut."""
+    FLARE_SECONDS, and stays on it for half a second, is a flare (a burst of light the picture comes back from),
+    not a cut."""
     flash = flash_frames(fps, shortest)
     found, not_cuts = find(gray, flash)
     reach = round(FLARE_SECONDS * fps)
     kept: list[Cut] = []
+    hold = max(2, round(STEADY_SECONDS * fps))
     for i, c in enumerate(found):
         until = min(found[i + 1].frame if i + 1 < len(found) else len(gray), c.frame + reach + 1)
-        if any(_diff(gray[c.frame - 1], gray[f]) < SAME for f in range(c.frame + c.frames, until)):
+        # the picture before the burst started to rise, within the shot the cut ends
+        before = gray[max(found[i - 1].frame if i else 0, c.frame - 1 - hold // 2)]
+        # back, and it stays: a shot that moves past where the one before it stood has not come back to it
+        if any(all(_diff(before, gray[g]) < SAME for g in range(f, f + hold + 1))
+               for f in range(c.frame + c.frames, min(until, len(gray) - hold))):
             not_cuts.append(NotCut(c.frame, "flare"))
         else:
             kept.append(c)

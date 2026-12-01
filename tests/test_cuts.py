@@ -504,3 +504,25 @@ def test_a_burst_of_light_the_picture_comes_back_from_is_neither_a_cut_nor_a_han
     clip = np.rint(np.stack([one] * 48 + out + [white] * 14 + back + [one] * 48)).astype(np.uint8)
     found, spans, not_cuts = cuts.handoffs(clip, 24, 0.2)
     assert (found, spans) == ([], []) and not_cuts
+
+
+def test_a_cut_between_two_moving_shots_is_not_a_burst_of_light() -> None:
+    """Found in review: the second shot pans past where the first one stood, and the cut was dropped as a flare."""
+    second = []
+    for i in range(40):
+        frame = _wide(43 - 3 * i)
+        frame[:, 24:32] += 20
+        second.append(frame)
+    found, gradual, not_cuts = cuts.handoffs(np.stack([_wide(i) for i in range(30)] + second), 24, 0.2)
+    assert [c.frame for c in found] == [30] and not gradual and not not_cuts
+
+
+@pytest.mark.parametrize("fps", [24, 60])
+@pytest.mark.parametrize("speed", [0.5, 1, 2, 3])
+def test_a_pan_between_two_held_pictures_is_not_a_hand_off(fps: int, speed: float) -> None:
+    """Found in review: held for 2 s, panned for 4 s (`speed` pixels a frame at 24 fps), held for 2 s."""
+    wide = _texture(0, 60, 400)
+    step = speed * 24 / fps
+    xs = [10.0] * (2 * fps) + [10 + step * i for i in range(4 * fps)] + [10 + step * 4 * fps] * (2 * fps)
+    pan = np.rint(np.stack([_view(wide, x) for x in xs])).astype(np.uint8)
+    assert cuts.handoffs(pan, fps, 0.2) == ([], [], [])
