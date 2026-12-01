@@ -799,9 +799,10 @@ def list_sequences(limit: int = 20) -> list[dict[str, Any]]:
 
 
 def _remake(rid: str, src: Path, folder: Path, footage: bool, most: int) -> dict[str, Any]:
-    found = remake.analyze(src)
     work = folder / "work"
-    made = remake.draft(src, found["shots"], work, footage, most)
+    found = remake.analyze(src, work)  # a variable-rate video is read (and cut) as a constant-rate copy in work/
+    made = remake.draft(Path(found.get("video", src)), found["shots"], work, footage, most)
+    made["notes"] = [*found.get("notes", []), *made["notes"]]
     shots, beats, files = [], [], []
     for s in made["shots"]:
         if "clip" in s:

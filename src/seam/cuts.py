@@ -1,0 +1,308 @@
+"""Where a video cuts, from one read of it: every frame small and gray, and the time each was shown.
+
+The cut rules are reimplemented from an open shot detector (credited in the README; no code taken): a hard cut is
+a large change far above the change around it, a soft cut (a jump cut or punch-in within one take) a smaller change
+that stands alone. Seam's own rules for what comes and goes around a cut:
+
+- Two pictures closer than SAME are the same picture: SAME is the smallest change that can be a cut.
+- A flash lasts less than the shortest shot: 4 frames at 24 fps, 11 at 60 (`flash_frames`).
+- Changes of SAME or more that also change the picture's tones, at most a flash apart, are taken together (a
+  picture that keeps its tones while it changes is moving, and does not link them). Of these, the ones up to the
+  last frame that still shows the picture before them, and the ones after the first frame that then shows the
+  picture they end on, came and went (a flash, a glitch, a strobe), with every change between them: they are not
+  cuts, and not motion either, so they neither hide a cut next to them nor read as animation on twos.
+- Of what is left, the changes that stand out (hard or soft): a long run of changing frames that keeps its gray
+  tones is the camera moving (a whip), and joins nothing. The others, each at most a flash from the next, are one
+  event. It is not a cut when it leaves the picture that was there before it, as it was (some frame up to a
+  flash's length after it) or as the camera's own movement left it (the frame before, shifted or zoomed, explains
+  the frame it ends on while the picture was already moving: a jump in a pan, a flash over one). Otherwise it is
+  one cut, after the last of its frames that still shows the picture before; at its first change when none does
+  (a white frame between two shots starts the new one).
+
+Known limits: cuts less than a flash apart are one cut, a chain of them (or of jumps that stand out like cuts)
+one event, and so are the cuts under a strobe that runs across several shots; a loop between two pictures is a
+strobe, and where it stops on the other picture is a cut; a stretch in which every frame changes its tones (flat
+colours, a strobe-lit scene) that returns to the very picture before it is a glitch, however long; a flash over
+a picture that moves further than the shift search reaches (a tenth of the frame) between the frames either side
+of it is a cut; a whip in which the exposure of half the picture moves by seven gray levels or more is a cut.
+From the original rules: a change is measured against the median change of the
+half second around it, so a cut into or out of footage that moves fast is missed when it does not stand four
+times above that motion, a cut whose own glitch and its neighbours' fill half of that half second can land on
+a later frame of the glitch, and a glitch whose pictures each last two frames reads as animation on twos.
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+import math
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from . import media
+
+SIZE = (64, 36)  # the size frames are compared at
+NEIGHBOURS = 12  # frames each side a change is compared with
+HARD = (12.0, 4.0)  # mean gray change (0-255) a hard cut reaches, and times the typical change around it
+HELD_RATIO = 3.0  # ... for animation on twos (most frames repeat), whose typical change is taken over moving frames
+SOFT = (10.0, 8.0, 4.0)  # a soft cut: level, times the median around it, times the largest around it
+MOVING, BURSTS, HELD_SHARE = 0.5, 4, (0.25, 0.6)  # animation on twos: >= 4 bursts of change, 25-60 % of frames
+# moving (the lower bound is Seam's: two flashes near a cut are 4 bursts too, and hid the cut)
+LONG = 3  # a run of changing frames longer than this is a whip or a dissolve, judged as a whole
+SAME_TONES = 0.8  # a long run whose tones stay this close to the picture before is the camera moving
+FLASH_FRAMES = 4  # frames a flash can last at 24 fps (`flash_frames` for another rate): sharp changes this close
+# together are one event
+SAME = SOFT[0]  # two pictures closer than this are the same picture: no smaller change can be a cut
+EXPLAINED = 0.4  # a move: the frame before, shifted or zoomed, comes within this share of the change
+IN_MOTION = 0.15  # a move: the frames either side already change by this share of the change (0.3 in the original
+# rules; a jump that stands 4x above a pan rarely has neighbours at 0.3x, so the camera-move test could never apply)
+ZOOMS = 0.8 + 0.025 * np.arange(19)  # 0.8 .. 1.25
+SHIFTS = (6, 4)  # pixels at 64x36
+STEP_SLACK = 0.0015  # seconds a frame may sit off its slot (or one tick of the time base, if coarser)
+
+
+@dataclass(frozen=True)
+class Frames:
+    gray: np.ndarray  # (n, 36, 64) uint8 (kept small: 2.3 KB a frame)
+    times: list[float | None]  # each frame's presentation time
+    fps: float  # the stream's stated rate
+    tick: float = 0.0  # one unit of the stream's time base
+
+
+def read(video: Path, size: tuple[int, int] = SIZE, fps: float | None = None) -> Frames:
+    """Every frame of the video, decoded once to small gray pictures, and the time each is shown: the video packets'
+    times in display order, read without decoding; when they do not match the frames one for one (a stream-copied
+    trim keeps packets it does not show), the decoded frames' own times, at the cost of a second decode."""
+    media._ensure_ffmpeg()
+    fps = fps or media.probe(video).fps
+    w, h = size
+    run = subprocess.run(["ffmpeg", "-v", "error", "-i", str(video), "-map", "0:v:0", "-vf",
+                          f"scale={w}:{h}:flags=area,format=gray", "-fps_mode", "passthrough", "-f", "rawvideo", "-"],
+                         capture_output=True, check=False, timeout=600)
+    if run.returncode:
+        raise ValueError("not a readable video")
+    n = len(run.stdout) // (w * h)
+    gray = np.frombuffer(run.stdout[: n * w * h], np.uint8).reshape(n, h, w).copy()
+    tick, shown = _times(video, "packet=pts_time", "packets", "pts_time")
+    if len(shown) == n and None not in shown:
+        return Frames(gray, sorted(shown), fps, tick)  # type: ignore[arg-type]
+    _, shown = _times(video, "frame=best_effort_timestamp_time", "frames", "best_effort_timestamp_time")
+    return Frames(gray, shown if len(shown) == n else [None] * n, fps, tick)
+
+
+def _times(video: Path, entry: str, key: str, field: str) -> tuple[float, list[float | None]]:
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", f"stream=time_base:{entry}",
+                          "-of", "json", str(video)], capture_output=True, text=True, check=False, timeout=600)
+    try:
+        d = json.loads(out.stdout or "{}")
+    except ValueError:
+        return 0.0, []
+    num, _, den = (d.get("streams") or [{}])[0].get("time_base", "0/1").partition("/")
+    tick = float(num) / float(den) if den and float(den) else 0.0
+    times: list[float | None] = []
+    for item in d.get(key, []):
+        try:
+            times.append(float(item[field]))
+        except (KeyError, TypeError, ValueError):
+            times.append(None)
+    return tick, times
+
+
+def steady(times: list[float | None], fps: float, tick: float = 0.0) -> bool | None:
+    """True when frame i is shown i frames at `fps` after the first and each follows the one before by about a
+    frame, False when one does not, None when the frames carry no times to tell. Times are rounded to the time base,
+    so each may sit a tick off its slot; a dropped frame puts every later one a whole frame off its slot, and a
+    dropped or repeated time leaves a gap of two frames or none, all outside the slack even at one tick a frame."""
+    if not fps or len(times) < 2 or any(t is None for t in times):
+        return None
+    step = 1 / fps
+    slack = min(max(STEP_SLACK, tick), 0.75 * step)
+    first = times[0]
+    return (all(abs(t - first - i * step) <= slack for i, t in enumerate(times))  # type: ignore[operator]
+            and all(abs(b - a - step) <= min(2 * slack, 0.75 * step) for a, b in itertools.pairwise(times)))  # type: ignore[operator]
+
+
+def _changes(gray: np.ndarray) -> np.ndarray:
+    d = np.zeros(len(gray), np.float32)  # d[i]: frame i-1 to frame i, a frame at a time to keep memory flat
+    for i in range(1, len(gray)):
+        d[i] = _diff(gray[i - 1], gray[i])
+    return d
+
+
+def _diff(a: np.ndarray, b: np.ndarray) -> float:
+    return float(np.abs(a.astype(np.float32) - b.astype(np.float32)).mean())
+
+
+def _typical(around: np.ndarray) -> tuple[float, float]:
+    """The change a cut is measured against, and how many times above it a hard cut is."""
+    moving = around >= MOVING
+    bursts = int((moving & ~np.r_[False, moving[:-1]]).sum())
+    if around.size and bursts >= BURSTS and HELD_SHARE[0] <= moving.mean() <= HELD_SHARE[1]:
+        return max(1.0, _median(around[moving])), HELD_RATIO
+    return max(1.0, _median(around)), HARD[1]
+
+
+def _median(values: np.ndarray) -> float:
+    """The upper middle value (0 for none), as the original rules take it."""
+    return float(np.sort(values)[len(values) // 2]) if len(values) else 0.0
+
+
+def _moved(before: np.ndarray, after: np.ndarray) -> float:
+    """The smallest mean change left when `before` is zoomed about its centre and shifted to best match `after`."""
+    h, w = before.shape
+    cy, cx = (h - 1) / 2, (w - 1) / 2
+    dys, dxs = np.arange(-SHIFTS[1], SHIFTS[1] + 1), np.arange(-SHIFTS[0], SHIFTS[0] + 1)
+    best = float("inf")
+    for s in ZOOMS:
+        ys = np.clip(np.floor(cy + (np.arange(h)[None, :] - cy - dys[:, None]) / s + 0.5), 0, h - 1).astype(int)  # (dy, h)
+        xs = np.clip(np.floor(cx + (np.arange(w)[None, :] - cx - dxs[:, None]) / s + 0.5), 0, w - 1).astype(int)  # (dx, w)
+        warped = before[ys[:, None, :, None], xs[None, :, None, :]].astype(np.float32)  # (dy, dx, h, w)
+        best = min(best, float(np.abs(warped - after.astype(np.float32)).mean(axis=(2, 3)).min()))
+    return best
+
+
+def _tones(a: np.ndarray, b: np.ndarray) -> float:
+    """The share of their gray tones two pictures have in common (0-1), over sixteen tones. A pixel between two
+    tones counts for both in proportion, so one gray level moves a sixteenth of a pixel from a tone to the next,
+    never a whole pixel across an edge."""
+    return float(np.minimum(_spread(a), _spread(b)).sum()) / a.size
+
+
+def _spread(picture: np.ndarray) -> np.ndarray:
+    at = np.clip(picture.astype(np.float32).ravel() / 16 - 0.5, 0, 15)  # where a pixel sits among the tones' centres
+    low = np.floor(at).astype(int)
+    return np.bincount(low, 1 - (at - low), 16) + np.bincount(np.minimum(low + 1, 15), at - low, 16)
+
+
+def flash_frames(fps: float, shortest: float) -> int:
+    """The most frames a flash can last at `fps`: one fewer than the shortest shot (`shortest` seconds) takes, so a
+    picture shown for less than a shot is a flash at any frame rate (4 frames at 24 fps, 5 at 30, 11 at 60)."""
+    return max(1, math.ceil(shortest * fps - 1e-6) - 1)
+
+
+def _transient(gray: np.ndarray, d: np.ndarray, flash: int) -> np.ndarray:
+    """The changes that are a flash, a glitch or a strobe rather than a change of picture. Changes of SAME or more
+    that also change the picture's tones (a picture that keeps its tones while it changes is moving), at most a
+    flash apart, are taken together, with the picture before them and the picture they end on: the ones up to the
+    last frame that still shows the first (looked for a flash's length past them, for one that fades), and the ones
+    after the first frame that then shows the second, came and went."""
+    n = len(gray)
+    gone = np.zeros(n, bool)
+    sharp = [j for j in np.flatnonzero(d >= SAME).tolist() if _tones(gray[j - 1], gray[j]) < SAME_TONES]
+    group: list[int] = []
+    for j in [*sharp, n + flash + 1]:  # the last one closes the group before it
+        if group and j - group[-1] > flash:
+            c, e = group[0], group[-1]
+            old = max((f for f in range(c, min(e + flash, n - 1) + 1) if _diff(gray[c - 1], gray[f]) < SAME), default=c - 1)
+            new = next((f for f in range(old + 1, e + 1) if _diff(gray[e], gray[f]) < SAME), e)
+            for f in range(c, e + 1):  # every change in between, the ones that keep their tones too
+                gone[f] = d[f] >= SAME and (f <= old or f > new)
+            group = []
+        group.append(j)
+    return gone
+
+
+@dataclass(frozen=True)
+class Cut:
+    frame: int  # the first frame of the new shot
+    frames: int  # how many frames the change took
+    change: float
+
+
+@dataclass(frozen=True)
+class NotCut:
+    frame: int
+    kind: str  # "flash" or "move"
+
+
+def find(gray: np.ndarray, flash: int = FLASH_FRAMES) -> tuple[list[Cut], list[NotCut]]:
+    """The cuts in a run of small gray frames, and the large changes that are not cuts. `flash`: the most frames a
+    flash lasts at the video's frame rate (`flash_frames`)."""
+    n = len(gray)
+    d = _changes(gray)
+    gone = _transient(gray, d, flash)
+    quiet = np.where(gone, 0.0, d)  # what came and went is not motion: the rest is measured against this
+    hits = []
+    for i in np.flatnonzero((d >= SAME) & ~gone).tolist():
+        around = np.r_[quiet[max(1, i - NEIGHBOURS):i], quiet[i + 1:i + 1 + NEIGHBOURS]]
+        typical, ratio = _typical(around)
+        hard = d[i] >= HARD[0] and d[i] >= ratio * typical
+        soft = (d[i] >= SOFT[0] and d[i] >= SOFT[1] * max(1.0, _median(around))
+                and d[i] >= SOFT[2] * max(1.0, float(around.max()) if around.size else 0.0))
+        if hard or soft:
+            hits.append(i)
+    flashes = np.flatnonzero(gone).tolist()
+    not_cuts = [NotCut(j, "flash") for k, j in enumerate(flashes) if not k or j - flashes[k - 1] > flash]
+    runs: list[list[int]] = []  # hits on consecutive frames
+    for i in hits:
+        if runs and i - runs[-1][-1] == 1:
+            runs[-1].append(i)
+        else:
+            runs.append([i])
+    events: list[list[int]] = []  # the rest, each at most a flash from the next, are one event: one cut at most
+    for run in runs:
+        c, e = run[0], run[-1]
+        if len(run) > LONG:  # a long run in which every frame changes: a whip, a dissolve
+            held = _typical(np.r_[quiet[max(1, c - NEIGHBOURS):c], quiet[e + 1:e + 1 + NEIGHBOURS]])[1] == HELD_RATIO
+            if held or all(_tones(gray[c - 1], gray[k]) >= SAME_TONES for k in range(c, min(e + 2, n))):
+                not_cuts.append(NotCut(c, "move"))  # the camera moving: it joins nothing to anything
+                continue
+        if events and c - events[-1][-1] <= flash:
+            events[-1] += run
+        else:
+            events.append(run)
+    cuts = []
+    for hit in events:
+        c, e = hit[0], hit[-1]
+        before = gray[c - 1]
+        # it leaves the picture that was there before it: some frame from its last change to a flash's length after
+        back = any(_diff(before, gray[k]) < SAME for k in range(e, min(e + flash, n - 1) + 1))
+        # or the camera's own movement explains what it leaves (a jump in a pan, a flash over one): the picture was
+        # already moving either side, and the frame before, shifted or zoomed, is the frame after
+        net = min(_diff(before, gray[e]), float(d[hit].max()))
+        moved = (not back and c >= 2 and e + 1 < n and min(quiet[c - 1], quiet[e + 1]) >= IN_MOTION * net
+                 and _moved(before, gray[e]) < EXPLAINED * net)
+        if back or moved:
+            not_cuts.append(NotCut(c, "move" if moved and len(hit) == 1 else "flash"))
+            continue
+        # one cut, after the last frame of the event that still shows the picture before (a glitch longer than a
+        # flash, then the shot for a frame or two, then the cut)
+        seen = [f for f in range(c, e) if _diff(before, gray[f]) < SAME]
+        if seen:
+            not_cuts.append(NotCut(c, "flash"))
+            c = seen[-1] + 1
+        cuts.append(Cut(c, e - c + 1, float(d[c:e + 1].max())))
+    return cuts, sorted(not_cuts, key=lambda x: x.frame)
+
+
+def nearest_rate(fps: float) -> str:
+    """The standard frame rate closest to `fps`, as ffmpeg writes it."""
+    rates = {"24000/1001": 24000 / 1001, "24": 24.0, "25": 25.0, "30000/1001": 30000 / 1001, "30": 30.0, "50": 50.0,
+             "60000/1001": 60000 / 1001, "60": 60.0}
+    return min(rates, key=lambda r: abs(rates[r] - fps))
+
+
+def eval_rate(rate: str) -> float:
+    num, _, den = rate.partition("/")
+    return float(num) / float(den or 1)
+
+
+def constant_copy(video: Path, dst: Path, times: list[float | None]) -> Path:
+    """A constant-rate copy of a variable-rate video, with its sound: at the stream's stated rate when that is a
+    standard one (dropped frames lower the average, not the rate the video was made at), else at the standard rate
+    nearest its average. Each output frame shows the picture on screen at its time: a change between two slots appears at the later one,
+    never before it was shown."""
+    info = media.probe(video)
+    rate = nearest_rate(info.fps)
+    if abs(eval_rate(rate) - info.fps) > 0.001 * info.fps:
+        shown = [t for t in times if t is not None]
+        average = (len(shown) - 1) / (shown[-1] - shown[0]) if len(shown) > 1 and shown[-1] > shown[0] else 30.0
+        rate = nearest_rate(average)
+    audio = ["-map", "0:a:0", "-c:a", "aac"] if info.has_audio else ["-an"]
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(video), "-map", "0:v:0", *audio,
+                    "-vf", f"fps={rate}:round=up", "-c:v", "libx264", "-crf", "16", "-preset", "veryfast",
+                    "-pix_fmt", "yuv420p", str(dst)], check=True, capture_output=True, timeout=900)
+    return dst

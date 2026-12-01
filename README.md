@@ -253,5 +253,7 @@ Keep it SFW.
 
 Built on [ComfyUI](https://github.com/comfyanonymous/ComfyUI), the [Comfy SDK](https://github.com/Comfy-Org/comfy-python-sdk)
 and [comfy-api-proxy](https://github.com/Comfy-Org/comfy-api-proxy), [LTX](https://github.com/Lightricks/LTX-2) by
-Lightricks, and the open transition LoRA by valiantcat. Made for [#OpenSourceHiggsfield](https://comfy.org/open-source-higgsfield)
+Lightricks, and the open transition LoRA by valiantcat. The cut finder of Remake from a video takes its rules (hard and
+soft cuts, flashes, camera moves) from the shot detector of [HyperFrames](https://github.com/heygen-com/hyperframes)
+by HeyGen (Apache 2.0), reimplemented here; nothing of it is a dependency. Made for [#OpenSourceHiggsfield](https://comfy.org/open-source-higgsfield)
 by [@jdnichollsc](https://github.com/jdnichollsc).

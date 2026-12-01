@@ -1,0 +1,443 @@
+"""Cuts from one read of a video: hard and soft cuts, flashes, camera moves, dissolves, and frame times."""
+
+from __future__ import annotations
+
+import itertools
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from seam import cuts, media, remake
+
+
+def _flat(*levels_and_counts: tuple[float, int]) -> np.ndarray:
+    return np.concatenate([np.full((n, 36, 64), v, np.float32) for v, n in levels_and_counts])
+
+
+def _texture(seed: int = 0, h: int = 60, w: int = 160) -> np.ndarray:
+    """A smooth picture larger than a frame, so it can be panned and zoomed."""
+    rng = np.random.default_rng(seed)
+    small = rng.uniform(0, 255, (h // 10 + 2, w // 10 + 2))
+    ys, xs = np.linspace(0, small.shape[0] - 1.001, h), np.linspace(0, small.shape[1] - 1.001, w)
+    y0, x0 = ys.astype(int), xs.astype(int)
+    fy, fx = (ys - y0)[:, None], (xs - x0)[None, :]
+    a, b = small[y0][:, x0], small[y0][:, x0 + 1]
+    c, d = small[y0 + 1][:, x0], small[y0 + 1][:, x0 + 1]
+    return ((a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy).astype(np.float32)
+
+
+def _ffmpeg(*args: str) -> None:
+    try:
+        media._ensure_ffmpeg()
+    except RuntimeError:
+        pytest.skip("ffmpeg not installed")
+    subprocess.run(["ffmpeg", "-v", "error", "-y", *args], check=True, capture_output=True)
+
+
+# -- the rules -----------------------------------------------------------------------------------
+def test_a_hard_cut_is_found_on_its_frame():
+    found, _ = cuts.find(_flat((40, 30), (160, 30)))
+    assert [c.frame for c in found] == [30]
+
+
+def test_a_small_change_that_stands_alone_is_a_soft_cut():
+    found, _ = cuts.find(_flat((100, 30), (111, 30)))  # 11 levels: under a hard cut, alone in a still shot
+    assert [c.frame for c in found] == [30]
+
+
+def test_a_flash_that_returns_is_not_a_cut_but_one_between_two_shots_is():
+    found, not_cuts = cuts.find(_flat((30, 30), (250, 1), (30, 30)))
+    assert found == [] and [(n.frame, n.kind) for n in not_cuts] == [(30, "flash")]
+    found, _ = cuts.find(_flat((0, 30), (255, 1), (15, 30)))  # black, a white frame, navy: a cut under the flash
+    assert [c.frame for c in found] == [30]
+
+
+def test_a_dissolve_is_not_a_cut():
+    ramp = np.linspace(50, 146, 26)[1:-1]
+    gray = np.concatenate([_flat((50, 30)), np.stack([np.full((36, 64), v, np.float32) for v in ramp]), _flat((146, 30))])
+    assert cuts.find(gray)[0] == []
+
+
+def test_a_camera_move_is_not_a_cut_but_a_punch_in_from_a_still_is():
+    big = _texture()
+    xs = [*range(12), 17, *range(18, 30)]  # a pan of 1 px a frame that jumps 6 px once
+    found, not_cuts = cuts.find(np.stack([big[10:46, 10 + x:74 + x] for x in xs]))
+    assert found == [] and [(n.frame, n.kind) for n in not_cuts] == [(12, "move")]
+    still = big[10:46, 10:74]
+    moved = big[12:48, 13:77]  # 3 px right, 2 down
+    assert cuts._moved(still, moved) < 0.2 * cuts._diff(still, moved)  # explained, up to the new edges
+    tight = np.kron(still[9:27, 16:48], np.ones((2, 2), np.float32))  # the middle, twice as big
+    found, _ = cuts.find(np.concatenate([np.repeat(still[None], 20, 0), np.repeat(tight[None], 20, 0)]))
+    assert [c.frame for c in found] == [20]  # a punch-in out of a still picture stays a cut
+
+
+def test_steady_times():
+    assert cuts.steady([i / 30 for i in range(90)], 30.0) is True
+    assert cuts.steady([round(i / 30, 4) for i in range(90)], 30.0) is True  # printed to a few digits
+    assert cuts.steady([i / 30 + (0.02 if i > 40 else 0) for i in range(90)], 30.0) is False
+    assert cuts.steady([0.0, None, 2 / 30], 30.0) is None
+    assert cuts.steady([0, 0.04, 0.12, 0.16], 25.0, 0.04) is False  # a dropped frame, one tick a frame (AVI)
+    assert cuts.steady([i * 0.04 for i in range(50)], 25.0, 0.04) is True
+    for num, den in ((24000, 1001), (30000, 1001), (60000, 1001), (24, 1), (25, 1), (60, 1)):  # rounded times
+        for digits in (3, 2):  # a time base of 1 ms, 10 ms
+            times = [round(i * den / num, digits) for i in range(600)]
+            assert cuts.steady(times, num / den, 10.0 ** -digits) is True
+        dropped = [round(i * den / num, 3) for i in range(600) if i != 300]
+        assert cuts.steady(dropped, num / den, 0.001) is False
+    assert cuts.steady([i / 29.97 for i in range(3000)], 30.0) is False  # not the rate it states: frames drift
+    coarse = [round(0.0049 + i * 1001 / 60000, 2) for i in range(600)]
+    assert cuts.steady(coarse, 60000 / 1001, 0.01) is True
+    coarse[10] = coarse[9]  # two frames at one time
+    assert cuts.steady(coarse, 60000 / 1001, 0.01) is False
+    assert cuts.nearest_rate(29.9) == "30000/1001" and cuts.nearest_rate(24.2) == "24"
+
+
+# -- reading a file ------------------------------------------------------------------------------
+def test_read_gives_every_frame_and_its_time(tmp_path: Path):
+    clip = tmp_path / "cfr.mp4"
+    _ffmpeg("-f", "lavfi", "-i", "testsrc=duration=2:size=160x96:rate=30", "-c:v", "libx264", "-bf", "3",
+            "-pix_fmt", "yuv420p", str(clip))
+    f = cuts.read(clip)
+    assert f.gray.shape == (60, 36, 64) and f.fps == 30 and cuts.steady(f.times, f.fps) is True
+
+
+def test_a_variable_rate_video_is_read_as_a_constant_copy(tmp_path: Path):
+    clip = tmp_path / "vfr.mp4"
+    _ffmpeg("-f", "lavfi", "-i", "color=c=black:s=160x96:r=30:d=2", "-f", "lavfi", "-i", "color=c=white:s=160x96:r=30:d=2",
+            "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0,select='not(between(n,20,25))'",
+            "-fps_mode", "passthrough", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(clip))
+    assert cuts.steady(cuts.read(clip).times, media.probe(clip).fps) is False
+    with pytest.raises(ValueError, match="variable frame rate"):
+        remake.analyze(clip)
+    found = remake.analyze(clip, tmp_path / "work")
+    assert Path(found["video"]).is_file() and "variable frame rate" in found["notes"][0]
+    assert len(found["shots"]) == 2 and abs(found["shots"][1]["start"] - 2.0) <= 1.5 / 30  # the white starts at 2 s in both
+    copy = Path(found["video"])
+    assert cuts.steady(cuts.read(copy).times, media.probe(copy).fps) is True
+
+
+def test_shots_carry_their_frames(tmp_path: Path):
+    clip = tmp_path / "two.mp4"
+    _ffmpeg("-f", "lavfi", "-i", "color=c=black:s=160x96:r=24:d=1", "-f", "lavfi", "-i", "color=c=white:s=160x96:r=24:d=1.5",
+            "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0", "-pix_fmt", "yuv420p", str(clip))
+    shots = remake.analyze(clip)["shots"]
+    assert [(s["start_frame"], s["end_frame"]) for s in shots] == [(0, 24), (24, 60)]
+
+
+# -- found in review -----------------------------------------------------------------------------
+@pytest.mark.parametrize("length", [1, 2, 3, 4])
+def test_a_flash_of_up_to_four_frames_leaves_no_cut_on_the_way_back(length: int):
+    found, not_cuts = cuts.find(_flat((30, 30), (250, length), (30, 30)))
+    assert found == [] and {n.kind for n in not_cuts} == {"flash"}
+
+
+def test_a_flash_that_returns_on_the_last_frame_is_not_a_cut():
+    assert cuts.find(_flat((30, 30), (250, 2), (30, 1)))[0] == []
+
+
+def test_a_ramp_into_a_flash_does_not_hide_the_cut_under_it():
+    levels = [(0, 30), *[(v, 1) for v in (9, 18, 27, 36, 45, 54)], (255, 1), (18, 30)]  # 18 was seen 5 frames before
+    assert [c.frame for c in cuts.find(_flat(*levels))[0]] == [36]
+
+
+def test_a_flash_that_settles_on_another_picture_is_a_cut():
+    found, _ = cuts.find(_flat((0, 30), (255, 1), (0, 1), (40, 30)))  # back to black for a frame, then a new shot
+    assert [c.frame for c in found] == [32]
+    found, _ = cuts.find(_flat((0, 30), (255, 2), (40, 30)))  # no frame of black in between: the cut is under the flash
+    assert [c.frame for c in found] == [30]
+
+
+def test_a_single_frame_is_not_called_variable_rate(tmp_path: Path):
+    clip = tmp_path / "one.mp4"
+    _ffmpeg("-f", "lavfi", "-i", "color=c=red:s=160x96:r=30", "-frames:v", "1", "-pix_fmt", "yuv420p", str(clip))
+    assert len(remake.analyze(clip)["shots"]) == 1
+
+
+def test_animation_on_twos_is_measured_against_its_moving_frames():
+    levels = [100, 110, 110, 120, 120, 140, 150, 150, 160, 160]  # every other frame repeats; one step is twice the rest
+    assert cuts.find(_flat(*[(v, 1) for v in levels]))[0] == []
+
+
+@pytest.mark.parametrize("fps", [24, 25, 30, 60])
+def test_a_hard_cut_is_on_its_frame_at_any_rate(tmp_path: Path, fps: int):
+    clip = tmp_path / "two.mp4"
+    _ffmpeg("-f", "lavfi", "-i", f"testsrc=s=160x96:r={fps}:d=1", "-f", "lavfi", "-i", f"testsrc2=s=160x96:r={fps}:d=1",
+            "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0", "-pix_fmt", "yuv420p", str(clip))
+    shots = remake.analyze(clip)["shots"]
+    assert [(s["start_frame"], s["end_frame"]) for s in shots] == [(0, fps), (fps, 2 * fps)]
+
+
+def _three_shots(dst: Path, frames: list[int]) -> Path:
+    colours = ("black", "white", "navy")
+    inputs = [x for i, n in enumerate(frames) for x in ("-f", "lavfi", "-i", f"color=c={colours[i]}:s=160x96:r=30:d={n / 30}")]
+    _ffmpeg(*inputs, "-f", "lavfi", "-i", f"sine=d={sum(frames) / 30}", "-filter_complex",
+            "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]", "-map", "[v]", "-map", "3:a", "-pix_fmt", "yuv420p", "-c:a", "aac", str(dst))
+    return dst
+
+
+def test_footage_is_cut_to_the_frame_when_the_picture_starts_after_the_sound(tmp_path: Path):
+    frames = [31, 46, 60]
+    plain = _three_shots(tmp_path / "plain.mp4", frames)
+    late = tmp_path / "late.mp4"  # the same picture, half a second after the file (and its sound) starts
+    _ffmpeg("-itsoffset", "0.5", "-i", str(plain), "-i", str(plain), "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", str(late))
+    assert media.probe(late).lead == pytest.approx(0.5, abs=0.05)
+    made = remake.draft(late, remake.analyze(late)["shots"], tmp_path / "work", footage=True)
+    for shot, n, level in zip(made["shots"], frames, (16, 235, 30)):
+        gray = cuts.read(Path(shot["clip"])).gray
+        means = gray.reshape(len(gray), -1).mean(axis=1)
+        assert len(gray) == n and means.max() - means.min() < 3 and abs(means.mean() - level) < 25  # one colour only
+
+
+def test_a_constant_copy_never_shows_a_picture_before_it_was_shown(tmp_path: Path):
+    clip = tmp_path / "offgrid.mkv"  # white from 1.020 s: between two slots at 30 fps
+    _ffmpeg("-f", "lavfi", "-i", "color=c=black:s=160x96:r=30:d=1", "-f", "lavfi", "-i", "color=c=white:s=160x96:r=30:d=1",
+            "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0,setpts='PTS+if(gte(N,30),0.020/TB,0)'",
+            "-fps_mode", "passthrough", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(clip))
+    f = cuts.read(clip)
+    assert cuts.steady(f.times, f.fps, f.tick) is False
+    copy = cuts.constant_copy(clip, tmp_path / "copy.mp4", f.times)
+    g = cuts.read(copy)
+    first_white = int(np.argmax(g.gray.reshape(len(g.gray), -1).mean(axis=1) > 128))
+    assert first_white == 31  # the slot at 1.033 s, not the one at 1.000 s
+
+
+def test_frame_times_are_read_from_the_frames_when_packets_do_not_match(tmp_path: Path):
+    src = tmp_path / "src.mp4"
+    _ffmpeg("-f", "lavfi", "-i", "testsrc=s=160x96:r=30:d=4", "-c:v", "libx264", "-g", "60", "-pix_fmt", "yuv420p", str(src))
+    trimmed = tmp_path / "trimmed.mp4"  # a stream copy from mid-GOP keeps packets it does not show
+    _ffmpeg("-ss", "1.3", "-i", str(src), "-c", "copy", str(trimmed))
+    f = cuts.read(trimmed)
+    assert None not in f.times and cuts.steady(f.times, f.fps, f.tick) is True
+
+
+def test_a_strobe_of_several_levels_is_not_a_cut():
+    assert cuts.find(_flat((30, 30), (250, 1), (100, 1), (250, 1), (100, 2), (30, 30)))[0] == []
+    assert cuts.find(_flat((30, 30), (250, 2), (100, 1), (250, 1), (100, 1), (250, 1), (30, 30)))[0] == []
+
+
+def test_a_cut_right_after_a_flash_is_kept():
+    found, _ = cuts.find(_flat((30, 30), (250, 2), (30, 1), (120, 30)))  # back for one frame, then a new shot
+    assert [c.frame for c in found] == [33]
+
+
+def test_two_flashes_before_a_cut_do_not_hide_it():
+    found, _ = cuts.find(_flat((20, 25), (255, 4), (20, 4), (70, 9), (255, 2), (70, 30)))
+    assert [c.frame for c in found] == [33]
+
+
+def test_flashes_back_to_back_and_at_the_very_end_are_not_cuts():
+    assert cuts.find(_flat((30, 30), (250, 1), (30, 1), (150, 3), (30, 30)))[0] == []
+    assert cuts.find(_flat((30, 30), (250, 1), (30, 1)))[0] == []
+
+
+def test_a_cut_followed_at_once_by_a_flash_keeps_the_cut():
+    found, _ = cuts.find(_flat((30, 30), (120, 1), (250, 1), (120, 30)))
+    assert [c.frame for c in found] == [30]
+
+
+SHOTS, FLASHES = (20, 70, 120, 170), (0, 45, 95, 145, 220, 255)  # every flash is 25 levels or more from every shot
+
+
+def _disturbance(rng: np.random.Generator, shot: int, on_cut: bool = False) -> list[tuple[int, int]]:
+    """Frames that are not the shot: a flash (one picture, up to 4 frames), a glitch (2-4 pictures, or 5-6, longer
+    than a flash; a frame each) or, inside a shot only, a strobe (a flash that alternates with the shot)."""
+    kind = str(rng.choice(["flash", "glitch", "long glitch", "strobe"], p=[0.6, 0.3, 0.1, 0] if on_cut else [0.45, 0.25, 0.1, 0.2]))
+    if kind == "flash":
+        return [(int(rng.choice(FLASHES)), int(rng.integers(1, 5)))]
+    if kind != "strobe":
+        pictures = int(rng.integers(5, 7)) if kind == "long glitch" else int(rng.integers(2, 5))
+        return [(int(v), 1) for v in rng.choice(FLASHES, pictures, replace=False)]
+    flash, out = int(rng.choice(FLASHES)), []
+    for _ in range(int(rng.integers(2, 5))):
+        out += [(flash, int(rng.integers(1, 3))), (shot, int(rng.integers(1, 3)))]
+    return out[:-1]  # ends on the flash: the shot comes back after it
+
+
+def test_random_shots_with_flashes_glitches_and_strobes_give_one_cut_per_change_of_shot():
+    """Flat shots, each held for 5-30 frames and then disturbed up to three times (a frame or more of the shot after
+    each), with something on four cuts in ten: one cut per change of shot, where the old picture stops, and no
+    other. The one exception is the original rules': where half or more of the frames within NEIGHBOURS of a cut
+    change, it is measured against those changes and can land on a later frame of its own glitch."""
+    rng = np.random.default_rng(7)
+    for _ in range(600):
+        parts: list[tuple[int, int]] = []
+        want: list[int] = []
+        level = int(rng.choice(SHOTS))
+        for shot in range(int(rng.integers(2, 6))):
+            if shot:
+                level = int(rng.choice([v for v in SHOTS if v != level]))
+                want.append(sum(n for _, n in parts))  # the old picture stops here, whatever is on the cut
+                if rng.random() < 0.4:
+                    parts += _disturbance(rng, level, on_cut=True)
+            parts.append((level, int(rng.integers(5, 31))))  # the shot, held for longer than a flash
+            for _ in range(int(rng.integers(0, 4))):
+                parts += [*_disturbance(rng, level), (level, int(rng.integers(1, 11)))]
+        gray = _flat(*parts)
+        changes = np.flatnonzero(np.diff(gray[:, 0, 0].astype(int))) + 1
+        got = [c.frame for c in cuts.find(gray)[0]]
+        assert len(got) == len(want), (parts, want, got)
+        for g, w in zip(got, want):
+            crowded = int(((changes != w) & (abs(changes - w) <= cuts.NEIGHBOURS)).sum()) >= cuts.NEIGHBOURS
+            assert g == w or (crowded and w < g <= w + 6), (parts, want, got)
+
+
+# -- what comes and goes -------------------------------------------------------------------------
+def test_a_cut_after_a_strobe_is_where_the_old_picture_was_last_seen():
+    found, not_cuts = cuts.find(_flat((30, 30), (250, 2), (100, 1), (250, 1), (100, 1), (30, 1), (120, 30)))
+    assert [c.frame for c in found] == [36] and [(n.frame, n.kind) for n in not_cuts] == [(30, "flash")]
+
+
+def test_what_a_flash_leaves_is_judged_like_any_other_change():
+    assert cuts.find(_flat((30, 30), (250, 1), (38, 30)))[0] == []  # 8 levels on: under the smallest cut
+    assert [c.frame for c in cuts.find(_flat((30, 30), (250, 1), (41, 30)))[0]] == [30]  # 11 levels on: a cut
+
+
+@pytest.mark.parametrize("end", [33, 36, 40, 41, 42, 43, 46, 47, 48, 49, 52])
+def test_a_flicker_is_judged_by_what_it_leaves_not_by_where_a_tone_ends(end: int):
+    found = cuts.find(_flat((32, 30), (47, 1), (32, 1), (47, 1), (32, 1), (47, 1), (end, 30)))[0]
+    assert [c.frame for c in found] == ([] if end - 32 < 10 else [34])
+
+
+@pytest.mark.parametrize(("parts", "cut"), [  # flashes a few frames before and after a plain cut, found by search
+    ([(70, 20), (255, 2), (70, 3), (255, 3), (70, 3), (170, 1), (0, 4), (170, 5), (0, 4), (170, 22)], 31),
+    ([(20, 20), (255, 2), (20, 1), (255, 3), (20, 4), (120, 3), (255, 4), (120, 2), (255, 3), (120, 24)], 30),
+    ([(20, 20), (255, 1), (20, 4), (255, 2), (20, 3), (255, 4), (20, 5), (120, 23)], 39),
+    ([(70, 20), (255, 2), (70, 4), (255, 4), (70, 1), (255, 3), (70, 2), (170, 21)], 36),
+])
+def test_flashes_next_to_a_cut_neither_hide_it_nor_move_it(parts: list[tuple[int, int]], cut: int):
+    assert [c.frame for c in cuts.find(_flat(*parts))[0]] == [cut]
+
+
+def test_a_strobe_with_a_cut_inside_it_gives_that_cut():
+    parts = [(20, 30)] + [(255, 2), (20, 2)] * 3 + [(255, 2), (120, 2)] * 3 + [(120, 30)]
+    assert [c.frame for c in cuts.find(_flat(*parts))[0]] == [42]  # after the last frame of the old picture
+
+
+def test_a_glitch_before_a_cut_does_not_hide_it():
+    parts = [(120, 24), (255, 1), (0, 1), (95, 2), (120, 9), (45, 1), (255, 2), (95, 2), (145, 2), (120, 4), (170, 30)]
+    assert [c.frame for c in cuts.find(_flat(*parts))[0]] == [48]
+
+
+def test_a_cutaway_to_busy_footage_and_back_is_two_cuts():
+    """A dark picture that is still, a bright one that pans fast enough for every frame to change by SAME or more,
+    the dark one again: what lies between is a shot, not something that came and went."""
+    dark, bright = _texture(0, 60, 400) * 0.4, 150 + _texture(5, 60, 400) * 0.4
+    still = dark[10:46, 10:74]
+    for length in (12, 24):
+        busy = [bright[10:46, 10 + 5 * i:74 + 5 * i] for i in range(length)]
+        assert min(float(np.abs(a - b).mean()) for a, b in itertools.pairwise(busy)) >= cuts.SAME
+        gray = np.stack([still] * 30 + busy + [still] * 30).astype(np.uint8)
+        assert [c.frame for c in cuts.find(gray)[0]] == [30, 30 + length]
+
+
+# -- tones ---------------------------------------------------------------------------------------
+def _plain(level: int) -> np.ndarray:
+    return np.full((36, 64), level, np.uint8)
+
+
+def test_tones_have_no_edges():
+    shared = [cuts._tones(_plain(100), _plain(100 + k)) for k in range(40)]
+    assert shared[0] == pytest.approx(1.0) and shared[-1] == pytest.approx(0.0)
+    assert all(-1e-6 <= a - b <= 1 / 16 + 1e-6 for a, b in itertools.pairwise(shared))  # a level moves a sixteenth
+    assert cuts._tones(_plain(47), _plain(48)) > 0.9  # either side of what was the edge between two tones
+    assert shared[3] >= cuts.SAME_TONES > shared[4]
+
+
+@pytest.mark.parametrize("dark", [(46, 47), (47, 48), (48, 49)])
+def test_a_whip_keeps_its_tones_when_the_exposure_moves_a_level(dark: tuple[int, int]):
+    """Stripes panned 3 px a frame for 5 frames, their dark half one level brighter from the third frame on: the
+    same scene moving, whether or not that level crosses from one tone to the next."""
+    def stripes(shift: int, level: int) -> np.ndarray:
+        return np.tile(np.where((np.arange(64) + shift) % 16 < 8, level, 200).astype(np.uint8), (36, 1))
+
+    shifts = [0] * 20 + [3, 6, 9, 12, 15] + [15] * 20
+    gray = np.stack([stripes(s, dark[0] if i < 22 else dark[1]) for i, s in enumerate(shifts)])
+    found, not_cuts = cuts.find(gray)
+    assert found == [] and [(n.frame, n.kind) for n in not_cuts] == [(20, "move")]
+
+
+# -- the length of a flash -----------------------------------------------------------------------
+def test_a_flash_lasts_less_than_the_shortest_shot_at_any_rate():
+    assert [cuts.flash_frames(fps, 0.2) for fps in (12, 24, 25, 30, 50, 60)] == [2, 4, 4, 5, 9, 11]
+    assert cuts.flash_frames(24000 / 1001, 0.2) == 4 and cuts.flash_frames(60000 / 1001, 0.2) == 11
+
+
+@pytest.mark.parametrize("fps", [24, 30, 50, 60])
+def test_a_tenth_of_a_second_of_white_is_a_flash_at_any_rate(tmp_path: Path, fps: int):
+    """A tenth of a second of white in a gray shot is one shot; three tenths of it is a shot of its own."""
+    def clip(name: str, white: int) -> Path:
+        gray = f"color=c=0x1e1e1e:s=160x96:r={fps}:d=2"
+        _ffmpeg("-f", "lavfi", "-i", gray, "-f", "lavfi", "-i", f"color=c=0xfafafa:s=160x96:r={fps}:d={white / fps}",
+                "-f", "lavfi", "-i", gray, "-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1:a=0",
+                "-pix_fmt", "yuv420p", str(tmp_path / name))
+        return tmp_path / name
+
+    assert len(remake.analyze(clip("flash.mp4", round(0.1 * fps)))["shots"]) == 1
+    assert len(remake.analyze(clip("insert.mp4", round(0.3 * fps)))["shots"]) == 3
+
+
+# -- a flash over a moving picture ---------------------------------------------------------------
+@pytest.mark.parametrize("speed", [1, 2])
+@pytest.mark.parametrize("flash", [1, 2, 3])
+def test_a_flash_over_a_moving_picture_is_not_a_cut_but_a_cut_under_it_is(speed: int, flash: int):
+    """A picture panned at a steady speed with white frames in the middle of the pan: no cut. The same pan with
+    the picture changed for another under the white frames: one cut."""
+    one, other = _texture(0, 60, 400), _texture(5, 60, 400)
+    pan = [one[10:46, 10 + speed * i:74 + speed * i] for i in range(60)]
+    over = np.stack(pan).astype(np.uint8)
+    over[30:30 + flash] = 250
+    found, not_cuts = cuts.find(over)
+    assert found == [] and [(n.frame, n.kind) for n in not_cuts] == [(30, "flash")]
+    white = [np.full((36, 64), 250.0)] * flash
+    under = np.stack(pan[:30] + white + [other[10:46, 10 + speed * i:74 + speed * i] for i in range(30)]).astype(np.uint8)
+    assert [c.frame for c in cuts.find(under)[0]] == [30]
+
+
+# -- found in review of the four fixes -----------------------------------------------------------
+@pytest.mark.parametrize("parts", [[(0, 1), (10, 1)], [(0, 2), (10, 2)], [(255, 1), (245, 1)], [(0, 1), (11, 1)]])
+def test_a_flash_of_two_pictures_with_the_same_tones_is_not_a_cut(parts: list[tuple[int, int]]):
+    """The change between the two pictures of the flash keeps its tones: it came and went with the rest."""
+    assert cuts.find(_flat((100, 30), *parts, (100, 30)))[0] == []
+
+
+def _stripes(low: int, high: int, shift: int) -> np.ndarray:
+    return np.tile(np.where((np.arange(64) + shift) % 16 < 8, low, high).astype(np.uint8), (36, 1))
+
+
+@pytest.mark.parametrize("flash", [4, 9, 11])
+@pytest.mark.parametrize("middle", [12, 16, 24])
+def test_camera_moves_do_not_join_the_two_cuts_of_a_cutaway(flash: int, middle: int):
+    """A pan, a cut, a shot with a pan of its own, a cut back: the pans are within a flash of the cuts at 50 and
+    60 fps, and joined them into one event that left the picture it started on."""
+    pan = (3, 6, 9, 12, 15)
+    one = [_stripes(48, 200, 0)] * 30 + [_stripes(48, 200, s) for s in pan] + [_stripes(48, 200, 15)] * 5
+    other = [_stripes(20, 100, 0)] * (middle - 10) + [_stripes(20, 100, s) for s in pan] + [_stripes(20, 100, 15)] * 5
+    found = cuts.find(np.stack(one + other + [_stripes(48, 200, 0)] * 60), flash)[0]
+    assert [c.frame for c in found] == [40, 40 + middle]
+
+
+def _wide(shift: float) -> np.ndarray:
+    """Stripes 16 px wide, shifted by a fraction of a pixel."""
+    x = (np.arange(64) + shift) % 32
+    low = np.floor(x)
+    level = lambda k: np.where(k % 32 < 16, 40.0, 160.0)
+    return np.tile(np.rint((1 - (x - low)) * level(low) + (x - low) * level(low + 1)).astype(np.uint8), (36, 1))
+
+
+def test_a_pan_that_speeds_up_for_two_frames_is_not_a_cut():
+    """What two frames of a jump leave is twice what either changes: the pan around it is measured against one."""
+    speed = [0.5] * 30 + [2, 2] + [0.5] * 38
+    assert cuts.find(np.stack([_wide(s) for s in np.cumsum(speed)]))[0] == []
+
+
+def test_a_cut_between_two_moving_shots_is_kept_when_the_second_comes_close_to_the_first():
+    """The second shot pans the other way and, four frames on, is nearly where the first one was: what the cut is
+    compared with is the frame it lands on, not the closest one after."""
+    second = []
+    for i in range(40):
+        frame = _wide(43 - 3 * i)
+        frame[:, 24:32] += 20
+        second.append(frame)
+    assert [c.frame for c in cuts.find(np.stack([_wide(i) for i in range(30)] + second))[0]] == [30]
