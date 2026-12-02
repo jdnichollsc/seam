@@ -426,10 +426,11 @@ def handoffs(gray: np.ndarray, fps: float, shortest: float) -> tuple[list[Cut], 
         until = min(found[i + 1].frame if i + 1 < len(found) else len(gray), c.frame + reach + 1)
         # the picture before the burst started to rise, within the shot the cut ends
         before = gray[max(found[i - 1].frame if i else 0, c.frame - 1 - hold // 2)]
-        # a burst (the cut lands on another picture), then back, and it stays: a shot that moves past where the one
-        # before it stood has not come back to it
-        if _diff(before, gray[c.frame]) >= SAME and any(all(_diff(before, gray[g]) < SAME for g in range(f, f + hold + 1))
-               for f in range(c.frame + c.frames, min(until, len(gray) - hold))):
+        # a burst (the cut lands on another picture) that fades back to it, and it stays. A shot that moves past where
+        # the one before it stood has not come back to it; a cut back, missed beside fast motion, does not fade.
+        far = [_diff(before, gray[f]) for f in range(c.frame, min(until + hold, len(gray)))]
+        back = next((j for j in range(1, len(far) - hold) if all(d < SAME for d in far[j:j + hold + 1])), None)
+        if far[0] >= SAME and back is not None and c.frame + back < until and far[back - 1] < HANDOFF:
             not_cuts.append(NotCut(c.frame, "flare"))
         else:
             kept.append(c)

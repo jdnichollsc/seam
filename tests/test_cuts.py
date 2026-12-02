@@ -546,3 +546,12 @@ def test_a_pan_over_a_soft_picture_is_not_a_hand_off(fps: int, speed: float) -> 
     at = [0.0] * (2 * fps) + [step * i for i in range(4 * fps)] + [step * 4 * fps] * (2 * fps)
     pan = np.stack([_view(soft, x) for x in at]).astype(np.uint8)
     assert cuts.handoffs(pan, fps, 0.2) == ([], [], [])
+
+
+def test_a_moving_insert_the_picture_cuts_back_from_is_not_a_burst_of_light() -> None:
+    """Found by measurement: a held picture, a second of a fast pan over another, the first again. The cut back is
+    missed beside the motion; the cut out must not then be dropped as a flare."""
+    one, other = _view(_texture(0, 60, 400), 100), _texture(1, 60, 400)
+    clip = np.stack([one] * 48 + [_view(other, 10 + 3 * i) for i in range(24)] + [one] * 48).astype(np.uint8)
+    found, _, not_cuts = cuts.handoffs(clip, 24, 0.2)
+    assert 48 in [c.frame for c in found] and not [x for x in not_cuts if x.kind == "flare"]
