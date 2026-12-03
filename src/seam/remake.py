@@ -3,6 +3,7 @@ that re-create its structure in Seam. ffmpeg only: nothing renders and nothing l
 
 from __future__ import annotations
 
+import itertools
 import math
 import subprocess
 from pathlib import Path
@@ -19,22 +20,17 @@ SHORTEST = 0.2  # seconds: nothing shorter counts as a shot
 INTO = 0.1  # seconds into a beat its still is taken at
 
 
-def cut_times(video: Path, frames: cuts.Frames | None = None) -> list[float]:
-    """The time each new shot starts at (the first excluded), from one read of every frame (`cuts.find`: flashes
-    and camera moves left out). A dissolve or a slow transition is not a cut here; the draft is for the user to
-    correct."""
-    f = frames or cuts.read(video)
-    return [c.frame / f.fps for c in cuts.find(f.gray, cuts.flash_frames(f.fps, SHORTEST))[0]]
-
-
 VFR = ("this video has a variable frame rate; convert it to a constant rate first, for example: "
        "ffmpeg -i in.mp4 -fps_mode cfr -r 30 -c:a copy out.mp4")
 
 
 def analyze(video: Path, work: Path | None = None) -> dict[str, Any]:
-    """`{source, shots}`: the video's size and length, and its shots in order as `{start, end}` seconds with the
-    frames they cover (`start_frame` included, `end_frame` excluded). A variable-rate video is analysed as a
-    constant-rate copy made in `work` (then `video` names the copy and `notes` says so); without `work` it is
+    """`{source, shots, handoffs}`: the video's size and length; its shots in order (a shot runs from one cut to
+    the next) as `{start, end}` seconds with the frames they cover (`start_frame` included, `end_frame` excluded)
+    and `still`, the moment the shot's picture is steadiest; and the gradual hand-offs found inside the shots (a
+    dissolve, a whip, smoke) as `{start, end, start_frame, end_frame, kind}`. Those are told, not acted on: the
+    detector takes some camera moves for one, so a shot is never split at one. A variable-rate video is analysed
+    as a constant-rate copy made in `work` (then `video` names the copy and `notes` says so); without `work` it is
     refused."""
     info = media.probe(video)
     if info.duration > MAX_SECONDS + 0.05:
@@ -51,8 +47,9 @@ def analyze(video: Path, work: Path | None = None) -> dict[str, Any]:
         why = "has a variable frame rate" if rate is False else "has frame times that could not be read"
         note = f"the video {why}; it was read as a constant {out['source']['fps']:g} fps copy"
         return {**out, "video": str(copy), "notes": [note, *out.get("notes", [])]}
+    found, gradual, _ = cuts.handoffs(frames.gray, frames.fps, SHORTEST)
     edges = [0.0]
-    for t in cut_times(video, frames=frames):
+    for t in (c.frame / frames.fps for c in found):
         if info.duration - t < SHORTEST:
             break  # a flash at the very end stays with the last shot
         if t - edges[-1] >= SHORTEST:
@@ -61,20 +58,29 @@ def analyze(video: Path, work: Path | None = None) -> dict[str, Any]:
             edges[-1] = t  # a flash of a frame or two ends the shot before it: the next starts on its own picture
     edges.append(info.duration)
     fps = frames.fps
+    n = len(frames.gray)
+    parts = [(a, b, round(a * fps), min(round(b * fps), n)) for a, b in itertools.pairwise(edges)]  # seconds, then frames
+    handoffs = [{"start": round(g.start / fps, 3), "end": round(g.end / fps, 3), "start_frame": g.start,
+                 "end_frame": g.end, "kind": g.kind} for g in gradual]
+    shots = [{"start": round(a, 3), "end": round(b, 3), "start_frame": fa, "end_frame": fb,
+              "still": round(cuts.stillest(frames.gray, fa, fb) / fps, 3)} for a, b, fa, fb in parts]
     return {"source": {"duration": round(info.duration, 3), "fps": round(fps, 3), "width": info.width,
-                       "height": info.height, "has_audio": info.has_audio},
-            "shots": [{"start": round(a, 3), "end": round(b, 3), "start_frame": round(a * fps),
-                       "end_frame": min(round(b * fps), len(frames.gray))} for a, b in zip(edges, edges[1:])]}
+                       "height": info.height, "has_audio": info.has_audio}, "shots": shots, "handoffs": handoffs}
 
 
 def beats(shots: list[dict[str, float]], most: int = MAX_BEATS, longest: float | None = None) -> list[dict[str, float]]:
     """The shots as at most `most` beats, the whole video still covered: a shot over `longest` is split evenly, then
-    the two neighbours that are shortest together are joined until they fit."""
+    the two neighbours that are shortest together are joined until they fit. A beat keeps the `still` of the shot
+    it starts with, when that moment is in it."""
     out: list[dict[str, float]] = []
     for s in shots:
         n = max(1, math.ceil((s["end"] - s["start"]) / longest - 1e-9)) if longest else 1
         step = (s["end"] - s["start"]) / n
-        out += [{"start": s["start"] + i * step, "end": s["start"] + (i + 1) * step} for i in range(n)]
+        for i in range(n):
+            part = {"start": s["start"] + i * step, "end": s["start"] + (i + 1) * step}
+            if "still" in s and part["start"] <= s["still"] < part["end"]:
+                part["still"] = s["still"]
+            out.append(part)
     parts = list(out)
     while len(out) > most:
         spans = [(out[i + 1]["end"] - out[i]["start"], i) for i in range(len(out) - 1)]
@@ -83,15 +89,15 @@ def beats(shots: list[dict[str, float]], most: int = MAX_BEATS, longest: float |
             out = []
             for p in parts:
                 if out and p["end"] - out[-1]["start"] <= longest + 1e-6:
-                    out[-1] = {"start": out[-1]["start"], "end": p["end"]}
+                    out[-1] = {**out[-1], "end": p["end"]}
                 else:
                     out.append(dict(p))
             if len(out) > most:
                 raise ValueError(f"this video does not fit in {most} shots of up to {longest:g} s")
             break
         _, i = min(fits)
-        out[i:i + 2] = [{"start": out[i]["start"], "end": out[i + 1]["end"]}]
-    return [{"start": round(b["start"], 3), "end": round(b["end"], 3)} for b in out]
+        out[i:i + 2] = [{**out[i], "end": out[i + 1]["end"]}]
+    return [{k: round(v, 3) for k, v in b.items()} for b in out]
 
 
 def _frame(video: Path, t: float, dst: Path, lead: float = 0.0) -> Path:
@@ -121,16 +127,18 @@ def _cut(video: Path, start: float, end: float, dst: Path, info: media.VideoInfo
 
 
 def draft(video: Path, shots: list[dict[str, float]], work: Path, footage: bool = False,
-          most: int = MAX_BEATS) -> dict[str, Any]:
-    """The sequence Seam proposes, as files in `work`: one shot per beat and a cut at every hand-off (the only
-    hand-off this analysis can tell). Re-create (default): each beat is a frame from its start, shown for the beat's
-    length; `footage`: each beat is that part of the video itself. `notes` says where the engine's limits changed
-    something."""
+          most: int = MAX_BEATS, handoffs: list[dict[str, Any]] | tuple[()] = ()) -> dict[str, Any]:
+    """The sequence Seam proposes, as files in `work`: one shot per beat and a cut at every hand-off. Re-create
+    (default): each beat is the shot's steadiest frame, shown for the beat's length; `footage`: each beat is that
+    part of the video itself. `notes` says where the engine's limits changed something, and where the video seems
+    to change picture gradually inside a shot (`handoffs`, from `analyze`): the shot is not split there.
+    """
     if not 2 <= most <= MAX_BEATS:
         raise ValueError(f"a sequence has 2-{MAX_BEATS} shots")
     found = beats(shots, most, CLIP[1] if footage else None)
     if len(found) < 2:
-        raise ValueError("no cut was found in this video: a sequence needs at least two shots")
+        gradual = f" ({len(handoffs)} gradual change(s) of picture were found, the first at {handoffs[0]['start']:.1f} s; shots are split at cuts only)" if handoffs else ""
+        raise ValueError(f"no cut was found in this video{gradual}: a sequence needs at least two shots")
     work.mkdir(parents=True, exist_ok=True)
     info = media.probe(video)
     out, notes = [], []
@@ -147,7 +155,13 @@ def draft(video: Path, shots: list[dict[str, float]], work: Path, footage: bool 
             notes.append(f"shot {i + 1} is under {CLIP[0]:g} s: it is an image, shown for {hold:g} s")
         elif abs(hold - seconds) > 0.01:
             notes.append(f"shot {i + 1} lasts {seconds:.1f} s in the video; an image shows for {hold:g} s")
-        # a moment into the beat, not its first frame: that one may be a flash or the tail of a blend
-        at = b["start"] + min(INTO, seconds / 2)
+        # the shot's steadiest moment; failing that a moment into the beat, not its first frame (a flash, a blend's tail)
+        at = b.get("still", b["start"] + min(INTO, seconds / 2))
         out.append({**beat, "image": str(_frame(video, at, work / f"beat{i + 1}.png", info.lead)), "hold": round(hold, 2)})
-    return {"shots": out, "segments": [{"preset": "cut"} for _ in out[1:]], "story": "", "notes": notes}
+    for h in handoffs:
+        at = next((i for i, b in enumerate(found) if b["start"] <= h["start"] < b["end"]), None)
+        what = f"a {'dissolve' if h['kind'] == 'dissolve' else 'gradual change of picture'} of {h['end'] - h['start']:.1f} s at {h['start']:.1f} s"
+        notes.append(f"shot {at + 1} seems to hold {what} (or a camera move): it is one shot here" if at is not None
+                     else f"the video seems to hold {what}")
+    return {"shots": out, "segments": [{"preset": "cut"} for _ in out[1:]], "story": "", "notes": notes,
+            "handoffs": [dict(h) for h in handoffs]}

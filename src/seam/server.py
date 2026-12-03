@@ -801,7 +801,7 @@ def list_sequences(limit: int = 20) -> list[dict[str, Any]]:
 def _remake(rid: str, src: Path, folder: Path, footage: bool, most: int) -> dict[str, Any]:
     work = folder / "work"
     found = remake.analyze(src, work)  # a variable-rate video is read (and cut) as a constant-rate copy in work/
-    made = remake.draft(Path(found.get("video", src)), found["shots"], work, footage, most)
+    made = remake.draft(Path(found.get("video", src)), found["shots"], work, footage, most, found.get("handoffs", ()))
     made["notes"] = [*found.get("notes", []), *made["notes"]]
     shots, beats, files = [], [], []
     for s in made["shots"]:
@@ -823,7 +823,7 @@ def _remake(rid: str, src: Path, folder: Path, footage: bool, most: int) -> dict
         files.append(str(kept))
     return {"id": rid, "source": found["source"], "found": len(found["shots"]), "footage": footage, "beats": beats,
             "draft": {"shots": shots, "segments": made["segments"], "story": made["story"]}, "files": files,
-            "notes": made["notes"]}
+            "notes": made["notes"], "handoffs": made["handoffs"]}
 
 
 @app.post("/api/remakes", status_code=201)

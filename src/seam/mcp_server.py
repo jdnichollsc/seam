@@ -206,10 +206,11 @@ async def analyze_video(path: str, footage: bool = False, max_beats: int = 8) ->
     sequence draft. Nothing renders and nothing is queued.
 
     Its cuts become the shots (at most max_beats, 2-8: neighbours are joined when there are more) and every
-    hand-off is a cut. Default: each shot is a still from the start of its part of the video, to re-create with
+    hand-off is a cut. Default: each shot is the steadiest frame of its part of the video, to re-create with
     the user's own or generated images; footage=True: each shot is that part of the video itself. Returns shots
     (file paths), holds, segments and story, ready for create_sequence, plus beats (where each shot sits in the
-    video) and notes (what the limits changed). Show the user the draft and agree on it first: replace stills, turn
+    video), handoffs (where a shot seems to change picture gradually, a dissolve or a whip: start, end, kind; a
+    hint, sometimes a camera move, and shots are never split there) and notes (those, and what the limits changed). Show the user the draft and agree on it first: replace stills, turn
     a cut into an effect by replacing that segment with {"preset": …}. Music, voices and real people's faces are
     not copied: the user supplies their own.
     """
@@ -230,7 +231,7 @@ async def analyze_video(path: str, footage: bool = False, max_beats: int = 8) ->
     out = r.json()
     return {"shots": out["files"], "holds": [s.get("hold") for s in out["draft"]["shots"]],
             "segments": out["draft"]["segments"], "story": out["draft"]["story"], "beats": out["beats"],
-            "found": out["found"], "source": out["source"], "notes": out["notes"]}
+            "found": out["found"], "source": out["source"], "notes": out["notes"], "handoffs": out.get("handoffs", [])}
 
 
 @server.tool()
