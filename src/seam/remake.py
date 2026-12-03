@@ -25,12 +25,13 @@ VFR = ("this video has a variable frame rate; convert it to a constant rate firs
 
 
 def analyze(video: Path, work: Path | None = None) -> dict[str, Any]:
-    """`{source, shots, handoffs}`: the video's size and length; its shots in order as `{start, end}` seconds with
-    the frames they cover (`start_frame` included, `end_frame` excluded) and `still`, the moment the shot's picture
-    is steadiest; and the gradual hand-offs between shots (a dissolve, a whip, smoke), which belong to neither
-    shot: the one before ends where the hand-off starts and the next begins where it ends. A variable-rate video
-    is analysed as a constant-rate copy made in `work` (then `video` names the copy and `notes` says so); without
-    `work` it is refused."""
+    """`{source, shots, handoffs}`: the video's size and length; its shots in order (a shot runs from one cut to
+    the next) as `{start, end}` seconds with the frames they cover (`start_frame` included, `end_frame` excluded)
+    and `still`, the moment the shot's picture is steadiest; and the gradual hand-offs found inside the shots (a
+    dissolve, a whip, smoke) as `{start, end, start_frame, end_frame, kind}`. Those are told, not acted on: the
+    detector takes some camera moves for one, so a shot is never split at one. A variable-rate video is analysed
+    as a constant-rate copy made in `work` (then `video` names the copy and `notes` says so); without `work` it is
+    refused."""
     info = media.probe(video)
     if info.duration > MAX_SECONDS + 0.05:
         raise ValueError(f"a reference video is up to {MAX_SECONDS / 60:g} minutes (this one is {info.duration:.0f} s)")
@@ -59,15 +60,8 @@ def analyze(video: Path, work: Path | None = None) -> dict[str, Any]:
     fps = frames.fps
     n = len(frames.gray)
     parts = [(a, b, round(a * fps), min(round(b * fps), n)) for a, b in itertools.pairwise(edges)]  # seconds, then frames
-    shortest = cuts.flash_frames(fps, SHORTEST) + 1
-    handoffs = []
-    for g in gradual:  # a hand-off splits its shot in two when a shot is left either side
-        i = next((i for i, p in enumerate(parts) if p[2] <= g.start and g.end <= p[3]), None)
-        if i is not None and g.start - parts[i][2] >= shortest and parts[i][3] - g.end >= shortest:
-            a, b, fa, fb = parts[i]
-            parts[i:i + 1] = [(a, g.start / fps, fa, g.start), (g.end / fps, b, g.end, fb)]
-            handoffs.append({"start": round(g.start / fps, 3), "end": round(g.end / fps, 3), "start_frame": g.start,
-                             "end_frame": g.end, "kind": g.kind})
+    handoffs = [{"start": round(g.start / fps, 3), "end": round(g.end / fps, 3), "start_frame": g.start,
+                 "end_frame": g.end, "kind": g.kind} for g in gradual]
     shots = [{"start": round(a, 3), "end": round(b, 3), "start_frame": fa, "end_frame": fb,
               "still": round(cuts.stillest(frames.gray, fa, fb) / fps, 3)} for a, b, fa, fb in parts]
     return {"source": {"duration": round(info.duration, 3), "fps": round(fps, 3), "width": info.width,
@@ -134,16 +128,17 @@ def _cut(video: Path, start: float, end: float, dst: Path, info: media.VideoInfo
 
 def draft(video: Path, shots: list[dict[str, float]], work: Path, footage: bool = False,
           most: int = MAX_BEATS, handoffs: list[dict[str, Any]] | tuple[()] = ()) -> dict[str, Any]:
-    """The sequence Seam proposes, as files in `work`: one shot per beat and a cut at every hand-off; choosing a
-    transition for one is the user's call, and `notes` says where the video had a gradual one (`handoffs`, from
-    `analyze`). Re-create (default): each beat is the shot's steadiest frame, shown for the beat's length;
-    `footage`: each beat is that part of the video itself. `notes` also says where the engine's limits changed
-    something."""
+    """The sequence Seam proposes, as files in `work`: one shot per beat and a cut at every hand-off. Re-create
+    (default): each beat is the shot's steadiest frame, shown for the beat's length; `footage`: each beat is that
+    part of the video itself. `notes` says where the engine's limits changed something, and where the video seems
+    to change picture gradually inside a shot (`handoffs`, from `analyze`): the shot is not split there.
+    """
     if not 2 <= most <= MAX_BEATS:
         raise ValueError(f"a sequence has 2-{MAX_BEATS} shots")
     found = beats(shots, most, CLIP[1] if footage else None)
     if len(found) < 2:
-        raise ValueError("no cut was found in this video: a sequence needs at least two shots")
+        gradual = f" ({len(handoffs)} gradual change(s) of picture were found, the first at {handoffs[0]['start']:.1f} s; shots are split at cuts only)" if handoffs else ""
+        raise ValueError(f"no cut was found in this video{gradual}: a sequence needs at least two shots")
     work.mkdir(parents=True, exist_ok=True)
     info = media.probe(video)
     out, notes = [], []
@@ -164,10 +159,9 @@ def draft(video: Path, shots: list[dict[str, float]], work: Path, footage: bool 
         at = b.get("still", b["start"] + min(INTO, seconds / 2))
         out.append({**beat, "image": str(_frame(video, at, work / f"beat{i + 1}.png", info.lead)), "hold": round(hold, 2)})
     for h in handoffs:
-        at = next((i for i, (x, y) in enumerate(itertools.pairwise(found))
-                   if x["end"] <= h["start"] + 1e-3 and h["end"] <= y["start"] + 1e-3), None)
-        what = f"a {'dissolve' if h['kind'] == 'dissolve' else 'transition'} of {h['end'] - h['start']:.1f} s at {h['start']:.1f} s"
-        notes.append(f"{what}, between shots {at + 1} and {at + 2}, is a cut here: pick a transition for it"
-                     if at is not None else f"{what} is inside a shot here (shots were joined)")
+        at = next((i for i, b in enumerate(found) if b["start"] <= h["start"] < b["end"]), None)
+        what = f"a {'dissolve' if h['kind'] == 'dissolve' else 'gradual change of picture'} of {h['end'] - h['start']:.1f} s at {h['start']:.1f} s"
+        notes.append(f"shot {at + 1} seems to hold {what} (or a camera move): it is one shot here" if at is not None
+                     else f"the video seems to hold {what}")
     return {"shots": out, "segments": [{"preset": "cut"} for _ in out[1:]], "story": "", "notes": notes,
             "handoffs": [dict(h) for h in handoffs]}
