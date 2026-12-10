@@ -47,7 +47,10 @@ def analyze(video: Path, work: Path | None = None) -> dict[str, Any]:
         why = "has a variable frame rate" if rate is False else "has frame times that could not be read"
         note = f"the video {why}; it was read as a constant {out['source']['fps']:g} fps copy"
         return {**out, "video": str(copy), "notes": [note, *out.get("notes", [])]}
-    found, gradual, _ = cuts.handoffs(frames.gray, frames.fps, SHORTEST)
+    found, gradual, passing = cuts.handoffs(frames.gray, frames.fps, SHORTEST)
+    flash = cuts.flash_frames(frames.fps, SHORTEST)
+    # no still from inside a flash or a gradual change of picture
+    skip = [(g.start, g.end) for g in gradual] + [(x.frame - 1, x.frame + flash + 1) for x in passing]
     edges = [0.0]
     for t in (c.frame / frames.fps for c in found):
         if info.duration - t < SHORTEST:
@@ -63,7 +66,7 @@ def analyze(video: Path, work: Path | None = None) -> dict[str, Any]:
     handoffs = [{"start": round(g.start / fps, 3), "end": round(g.end / fps, 3), "start_frame": g.start,
                  "end_frame": g.end, "kind": g.kind} for g in gradual]
     shots = [{"start": round(a, 3), "end": round(b, 3), "start_frame": fa, "end_frame": fb,
-              "still": round(cuts.stillest(frames.gray, fa, fb) / fps, 3)} for a, b, fa, fb in parts]
+              "still": round(cuts.stillest(frames.gray, fa, fb, skip) / fps, 3)} for a, b, fa, fb in parts]
     return {"source": {"duration": round(info.duration, 3), "fps": round(fps, 3), "width": info.width,
                        "height": info.height, "has_audio": info.has_audio}, "shots": shots, "handoffs": handoffs}
 

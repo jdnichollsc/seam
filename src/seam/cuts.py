@@ -425,21 +425,18 @@ def handoffs(gray: np.ndarray, fps: float, shortest: float) -> tuple[list[Cut], 
     return found, spans(gray, fps, [c.frame for c in found], flash + 1), not_cuts
 
 
-def stillest(gray: np.ndarray, start: int, end: int) -> int:
+def stillest(gray: np.ndarray, start: int, end: int, skip: list[tuple[int, int]] | tuple[()] = ()) -> int:
     """The frame of `start`..`end` (excluded) that changes least from the one before it and the one after, among
-    those that show the shot's own picture: about as much contrast as the shot has, and no further from its typical
-    picture than half its frames are. A flat frame (black at the end of a fade, a white flash) changes least of all,
-    and is not the shot's picture. A shot that changes picture inside it (a cut missed, an insert that dissolves
-    back) is shown by the picture it holds longest."""
+    those outside `skip` (frame ranges, end excluded: the flashes and gradual changes found in it) with at least half
+    the contrast of the shot's sharpest frames. A flat frame (black at the end of a fade, a white flash, the bare
+    background an object has left) changes least of all, and is not the shot's picture."""
     if end - start < 3:
         return start
-    frames = gray[start:end].astype(np.float32)
-    typical = np.median(frames[::max(1, len(frames) // 64)], axis=0)
-    far = np.abs(frames - typical).mean(axis=(1, 2))
-    spread = frames.std(axis=(1, 2))
-    d = np.abs(np.diff(frames, axis=0)).mean(axis=(1, 2))  # d[j]: the change into frame start + 1 + j
-    inner = range(1, len(frames) - 1)
-    own = [j for j in inner if far[j] <= np.median(far) and spread[j] >= np.median(spread) / 2] or list(inner)
+    spread = np.array([gray[f].std() for f in range(start, end)])
+    d = [_diff(gray[f - 1], gray[f]) for f in range(start + 1, end)]  # d[j]: the change into frame start + 1 + j
+    flat = float(np.percentile(spread, 90)) / 2
+    inner = [j for j in range(1, end - start - 1) if not any(a <= start + j < b for a, b in skip)] or list(range(1, end - start - 1))
+    own = [j for j in inner if spread[j] >= flat] or inner
     return start + min(own, key=lambda j: d[j - 1] + d[j])
 
 

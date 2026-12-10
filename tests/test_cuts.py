@@ -590,3 +590,16 @@ def test_a_moving_insert_the_picture_cuts_back_from_is_not_a_burst_of_light() ->
     clip = np.stack([one] * 48 + [_view(other, 10 + 3 * i) for i in range(24)] + [one] * 48).astype(np.uint8)
     found = cuts.handoffs(clip, 24, 0.2)[0]
     assert 48 in [c.frame for c in found]
+
+
+def test_the_still_is_not_taken_from_a_flash_that_keeps_some_of_the_picture() -> None:
+    """Found in review: a flash that keeps 60 % of a moving picture changes less than the motion around it."""
+    frames = [_wide(i) for i in range(48)]
+    for j in range(36, 40):
+        frames[j] = 0.6 * frames[j] + 0.4 * 250
+    clip = np.rint(np.stack(frames)).astype(np.uint8)
+    flash = cuts.flash_frames(24, 0.2)
+    _, _, passing = cuts.handoffs(clip, 24, 0.2)
+    skip = [(x.frame - 1, x.frame + flash + 1) for x in passing]
+    assert not 36 <= cuts.stillest(clip, 0, len(clip), skip) < 40
+
