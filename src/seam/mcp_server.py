@@ -205,8 +205,8 @@ async def analyze_video(path: str, footage: bool = False, max_beats: int = 8) ->
     """Turn a reference video (a local mp4/mov/webm, up to 3 minutes; the user's own or one they may reuse) into a
     sequence draft. Nothing renders and nothing is queued.
 
-    Its cuts become the shots (at most max_beats, 2-8: neighbours are joined when there are more) and every
-    hand-off is a cut. Default: each shot is the steadiest frame of its part of the video, to re-create with
+    Its cuts become the shots (at most max_beats, 2-8: neighbours are joined when there are more), joined by
+    cuts. Default: each shot is the frame that best shows its part of the video, to re-create with
     the user's own or generated images; footage=True: each shot is that part of the video itself. Returns shots
     (file paths), holds, segments and story, ready for create_sequence, plus beats (where each shot sits in the
     video), handoffs (where a shot seems to change picture gradually, a dissolve or a whip: start, end, kind; a

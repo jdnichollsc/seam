@@ -828,10 +828,10 @@ def _remake(rid: str, src: Path, folder: Path, footage: bool, most: int) -> dict
 
 @app.post("/api/remakes", status_code=201)
 async def create_remake(file: UploadFile = File(...), footage: bool = False, max_beats: int = remake.MAX_BEATS) -> dict[str, Any]:
-    """A reference video (up to 3 minutes, 200 MB) as a sequence draft: its cuts become the shots, every hand-off a
-    cut. `draft` is the body of POST /api/sequences, and each beat's `shot` is that shot as an upload (what
+    """A reference video (up to 3 minutes, 200 MB) as a sequence draft: its cuts become the shots, joined by
+    cuts. `draft` is the body of POST /api/sequences, and each beat's `shot` is that shot as an upload (what
     POST /api/uploads answers, plus `hold` for a still); nothing renders here and nothing is queued. Re-create
-    (default): each shot is a still from the start of its part of the video; `footage`: that part of the video itself.
+    (default): each shot is a still, the frame that best shows that part of the video; `footage`: that part itself.
     The video is not kept."""
     if (file.content_type or "") not in VIDEO_TYPES:
         raise HTTPException(400, "a reference is a video: mp4, mov or webm")

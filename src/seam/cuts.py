@@ -19,6 +19,9 @@ that stands alone. Seam's own rules for what comes and goes around a cut:
   one cut, after the last of its frames that still shows the picture before; at its first change when none does
   (a white frame between two shots starts the new one).
 
+Beyond the cuts: `spans` finds where a shot seems to change picture gradually (a dissolve, a whip, smoke): hints
+only, since it takes some camera moves for one; `stillest` picks the frame that best shows a shot's own picture.
+
 Known limits: cuts less than a flash apart are one cut, a chain of them (or of jumps that stand out like cuts)
 one event, and so are the cuts under a strobe that runs across several shots; a loop between two pictures is a
 strobe, and where it stops on the other picture is a cut; a stretch in which every frame changes its tones (flat
@@ -413,36 +416,31 @@ def spans(gray: np.ndarray, fps: float, cut_frames: list[int] | tuple[int, ...] 
 
 
 def handoffs(gray: np.ndarray, fps: float, shortest: float) -> tuple[list[Cut], list[Span], list[NotCut]]:
-    """Where one shot hands off to the next: the cuts, the gradual hand-offs between them, and the large changes
-    that are neither. A cut that fades back, with no other cut on the way, to the picture before it within
-    FLARE_SECONDS, and stays on it for half a second, is a flare (a burst of light the picture comes back from),
-    not a cut."""
+    """Where one shot hands off to the next: the cuts (as `find` gives them), the gradual hand-offs between them,
+    and the large changes that are neither. A burst of light that fades back is a cut here, as before: told apart
+    from a cut to a shot that fades or dissolves back, an object that leaves the frame, or a fade to black and up,
+    only by guesswork."""
     flash = flash_frames(fps, shortest)
     found, not_cuts = find(gray, flash)
-    reach = round(FLARE_SECONDS * fps)
-    kept: list[Cut] = []
-    hold = max(2, round(STEADY_SECONDS * fps))
-    for i, c in enumerate(found):
-        until = min(found[i + 1].frame if i + 1 < len(found) else len(gray), c.frame + reach + 1)
-        # the picture before the burst started to rise, within the shot the cut ends
-        before = gray[max(found[i - 1].frame if i else 0, c.frame - 1 - hold // 2)]
-        # a burst (the cut lands on another picture) that fades back to it, and it stays. A shot that moves past where
-        # the one before it stood has not come back to it; a cut back, missed beside fast motion, does not fade.
-        far = [_diff(before, gray[f]) for f in range(c.frame, min(until + hold, len(gray)))]
-        back = next((j for j in range(1, len(far) - hold) if all(d < SAME for d in far[j:j + hold + 1])), None)
-        if far[0] >= SAME and back is not None and c.frame + back < until and far[back - 1] < HANDOFF:
-            not_cuts.append(NotCut(c.frame, "flare"))
-        else:
-            kept.append(c)
-    return kept, spans(gray, fps, [c.frame for c in kept], flash + 1), sorted(not_cuts, key=lambda x: x.frame)
+    return found, spans(gray, fps, [c.frame for c in found], flash + 1), not_cuts
 
 
 def stillest(gray: np.ndarray, start: int, end: int) -> int:
-    """The frame of `start`..`end` (excluded) that changes least from the one before it and the one after."""
+    """The frame of `start`..`end` (excluded) that changes least from the one before it and the one after, among
+    those that show the shot's own picture: about as much contrast as the shot has, and no further from its typical
+    picture than half its frames are. A flat frame (black at the end of a fade, a white flash) changes least of all,
+    and is not the shot's picture. A shot that changes picture inside it (a cut missed, an insert that dissolves
+    back) is shown by the picture it holds longest."""
     if end - start < 3:
         return start
-    d = [_diff(gray[i - 1], gray[i]) for i in range(start + 1, end)]  # d[j]: the change into frame start + 1 + j
-    return min(range(start + 1, end - 1), key=lambda f: d[f - start - 1] + d[f - start])
+    frames = gray[start:end].astype(np.float32)
+    typical = np.median(frames[::max(1, len(frames) // 64)], axis=0)
+    far = np.abs(frames - typical).mean(axis=(1, 2))
+    spread = frames.std(axis=(1, 2))
+    d = np.abs(np.diff(frames, axis=0)).mean(axis=(1, 2))  # d[j]: the change into frame start + 1 + j
+    inner = range(1, len(frames) - 1)
+    own = [j for j in inner if far[j] <= np.median(far) and spread[j] >= np.median(spread) / 2] or list(inner)
+    return start + min(own, key=lambda j: d[j - 1] + d[j])
 
 
 def nearest_rate(fps: float) -> str:

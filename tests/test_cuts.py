@@ -496,14 +496,49 @@ def test_a_cut_is_not_a_hand_off_and_a_hand_off_needs_a_picture_either_side():
     assert cuts.handoffs(opens, 24, 0.2)[1] == []
 
 
-def test_a_burst_of_light_the_picture_comes_back_from_is_neither_a_cut_nor_a_hand_off():
+def test_a_burst_of_light_the_picture_comes_back_from_is_told_as_find_tells_it():
+    """Not dropped as a flare: a cut where `find` puts one (its fade back from white is at most a hint)."""
     one = _view(_texture(0, 60, 400))
     white = np.full_like(one, 245.0)
     out = [(1 - t) * one + t * white for t in (0.3, 0.6, 0.9)]
     back = [(1 - t) * white + t * one for t in np.linspace(0.05, 0.95, 16)]
     clip = np.rint(np.stack([one] * 48 + out + [white] * 14 + back + [one] * 48)).astype(np.uint8)
-    found, spans, not_cuts = cuts.handoffs(clip, 24, 0.2)
-    assert (found, spans) == ([], []) and not_cuts
+    found, spans, _ = cuts.handoffs(clip, 24, 0.2)
+    assert found == cuts.find(clip, cuts.flash_frames(24, 0.2))[0]
+    assert all(found[-1].frame <= g.start for g in spans) if found else spans == []
+
+
+def test_handoffs_keeps_every_cut_find_gives() -> None:
+    """Found in review: a cut whose picture comes back within two seconds was dropped as a burst of light. So were
+    a fade to black and up again, a shot that dissolves back, and an object that leaves the frame after a cut."""
+    rng = np.random.default_rng(3)
+    background = np.full((36, 64), 30.0)
+    leaving = []
+    for i in range(72):
+        frame = background.copy()
+        frame[:, min(64, 32 + i):min(64, 48 + i)] = 120
+        leaving.append(frame)
+    one, other = _view(_texture(0, 60, 400)), _view(_texture(1, 60, 400))
+    clips = {
+        "object leaves": [background] * 48 + leaving,
+        "dissolves back": [one] * 48 + [other] * 12 + [(1 - t) * other + t * one for t in np.linspace(0, 1, 12)] + [one] * 48,
+        "black and up": [one] * 48 + [one * 0] * 14 + [one * t for t in np.linspace(0, 1, 12)] + [one] * 48,
+    }
+    for name, frames in clips.items():
+        clip = np.clip(np.rint(np.stack(frames) + rng.normal(0, 0.5, (len(frames), 36, 64))), 0, 255).astype(np.uint8)
+        found = cuts.find(clip, cuts.flash_frames(24, 0.2))[0]
+        assert found and cuts.handoffs(clip, 24, 0.2)[0] == found, name
+
+
+def test_the_still_is_the_shots_own_picture_not_a_flash_or_black() -> None:
+    """Found in review: the steadiest frame of a shot was the middle of a white flash, or the black it fades to."""
+    pan = [_wide(i / 4) for i in range(96)]
+    flash = [*pan[:30], *[np.full((36, 64), 250.0)] * 4, *pan[34:]]
+    fade = [*pan[:60], *[pan[59] * t for t in np.linspace(1, 0, 12)], *[pan[0] * 0] * 24]
+    for name, frames in {"flash": flash, "fade to black": fade}.items():
+        clip = np.rint(np.stack(frames)).astype(np.uint8)
+        f = cuts.stillest(clip, 0, len(clip))
+        assert clip[f].std() > 20, (name, f)
 
 
 def test_a_cut_between_two_moving_shots_is_not_a_burst_of_light() -> None:
@@ -550,8 +585,8 @@ def test_a_pan_over_a_soft_picture_is_not_a_hand_off(fps: int, speed: float) -> 
 
 def test_a_moving_insert_the_picture_cuts_back_from_is_not_a_burst_of_light() -> None:
     """Found by measurement: a held picture, a second of a fast pan over another, the first again. The cut back is
-    missed beside the motion; the cut out must not then be dropped as a flare."""
+    missed beside the motion; the cut out must not then be dropped."""
     one, other = _view(_texture(0, 60, 400), 100), _texture(1, 60, 400)
     clip = np.stack([one] * 48 + [_view(other, 10 + 3 * i) for i in range(24)] + [one] * 48).astype(np.uint8)
-    found, _, not_cuts = cuts.handoffs(clip, 24, 0.2)
-    assert 48 in [c.frame for c in found] and not [x for x in not_cuts if x.kind == "flare"]
+    found = cuts.handoffs(clip, 24, 0.2)[0]
+    assert 48 in [c.frame for c in found]
