@@ -603,3 +603,13 @@ def test_the_still_is_not_taken_from_a_flash_that_keeps_some_of_the_picture() ->
     skip = [(x.frame - 1, x.frame + flash + 1) for x in passing]
     assert not 36 <= cuts.stillest(clip, 0, len(clip), skip) < 40
 
+
+def test_the_still_of_a_short_shot_or_one_that_ends_in_black_shows_the_picture() -> None:
+    """Found in review: a five-frame shot whose inside is a flash took the flash, and a shot that is mostly black after
+    a fade took black, since the contrast bar was measured over black frames."""
+    clip = np.rint(np.stack([_wide(i) for i in range(40)])).astype(np.uint8)
+    assert cuts.stillest(clip, 30, 35, [(31, 34)]) in (30, 34)
+    pic = [_wide(i) for i in range(8)]
+    fade = [pic[-1] * t for t in np.linspace(1, 0, 16)]
+    clip = np.rint(np.stack(pic + fade + [pic[0] * 0] * 240)).astype(np.uint8)
+    assert clip[cuts.stillest(clip, 0, len(clip))].std() > 20

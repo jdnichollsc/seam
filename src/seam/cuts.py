@@ -432,12 +432,15 @@ def stillest(gray: np.ndarray, start: int, end: int, skip: list[tuple[int, int]]
     background an object has left) changes least of all, and is not the shot's picture."""
     if end - start < 3:
         return start
+    n = end - start
     spread = np.array([gray[f].std() for f in range(start, end)])
     d = [_diff(gray[f - 1], gray[f]) for f in range(start + 1, end)]  # d[j]: the change into frame start + 1 + j
-    flat = float(np.percentile(spread, 90)) / 2
-    inner = [j for j in range(1, end - start - 1) if not any(a <= start + j < b for a, b in skip)] or list(range(1, end - start - 1))
-    own = [j for j in inner if spread[j] >= flat] or inner
-    return start + min(own, key=lambda j: d[j - 1] + d[j])
+    shown = spread[spread > 1]  # frames that show a picture at all: a long black tail must not lower the bar
+    flat = float(np.percentile(shown, 90)) / 2 if shown.size else 0.0
+    free = [j for j in range(n) if not any(a <= start + j < b for a, b in skip)] or list(range(n))
+    own = [j for j in free if spread[j] >= flat] or free
+    inner = [j for j in own if 0 < j < n - 1] or own  # a frame with a neighbour on each side, when there is one
+    return start + min(inner, key=lambda j: d[max(j - 1, 0)] + d[min(j, n - 2)])
 
 
 def nearest_rate(fps: float) -> str:
