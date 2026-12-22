@@ -113,6 +113,33 @@ class OrbitRecord:
         return asdict(self)
 
 
+@dataclass
+class SwapRecord:
+    """The person of one source shot of a remake, replaced. `shot` counts from 1; `point` is where the user clicked, in
+    the source's pixels; video = file in outputs/swaps once it succeeds."""
+    id: str
+    remake_id: str
+    shot: int
+    identity: str  # an upload's name
+    status: str
+    seed: int
+    tier: str
+    created_at: float
+    updated_at: float
+    prompt: str = ""
+    point: list[float] | None = None
+    recover: bool = False
+    comfy_job_id: str | None = None
+    submitting_at: float | None = None
+    error: str | None = None
+    video: str | None = None
+    notes: list[str] = field(default_factory=list)
+    progress: float = 0.0
+
+    def public(self) -> dict[str, Any]:
+        return asdict(self)
+
+
 def _where(trashed: bool) -> str:
     return f"WHERE json_extract(data, '$.deleted_at') IS {'NOT ' if trashed else ''}NULL"
 
@@ -127,7 +154,14 @@ class JobStore:
             self._db.execute("CREATE TABLE IF NOT EXISTS sequences (id TEXT PRIMARY KEY, data TEXT NOT NULL, created REAL)")
             self._db.execute("CREATE TABLE IF NOT EXISTS shots (id TEXT PRIMARY KEY, data TEXT NOT NULL, created REAL)")
             self._db.execute("CREATE TABLE IF NOT EXISTS orbits (id TEXT PRIMARY KEY, data TEXT NOT NULL, created REAL)")
+            self._db.execute("CREATE TABLE IF NOT EXISTS swaps (id TEXT PRIMARY KEY, data TEXT NOT NULL, created REAL)")
             self._db.commit()
+
+    def mentions(self, text: str) -> bool:
+        """Whether any record holds `text`: an upload's name, before its file is deleted."""
+        with self._lock:
+            return any(self._db.execute(f"SELECT 1 FROM {table} WHERE instr(data, ?) LIMIT 1", (text,)).fetchone()
+                       for table in ("jobs", "sequences", "shots", "orbits", "swaps"))
 
     # -- persistence ---------------------------------------------------------------------------
     def _save(self, job: JobRecord) -> None:
@@ -301,6 +335,49 @@ class JobStore:
             self._db.execute("DELETE FROM orbits WHERE id = ?", (orbit_id,))
             self._db.commit()
 
+    # -- swaps ---------------------------------------------------------------------------------
+    def _save_swap(self, swap: SwapRecord) -> None:
+        with self._lock:
+            self._db.execute("INSERT OR REPLACE INTO swaps (id, data, created) VALUES (?, ?, ?)",
+                             (swap.id, json.dumps(swap.public()), swap.created_at))
+            self._db.commit()
+
+    def create_swap(self, **fields: Any) -> SwapRecord:
+        now = time.time()
+        swap = SwapRecord(id="w" + uuid.uuid4().hex[:11], status="queued", created_at=now, updated_at=now, **fields)
+        self._save_swap(swap)
+        self._publish(swap)
+        return swap
+
+    def get_swap(self, swap_id: str) -> SwapRecord | None:
+        with self._lock:
+            row = self._db.execute("SELECT data FROM swaps WHERE id = ?", (swap_id,)).fetchone()
+        return SwapRecord(**json.loads(row[0])) if row else None
+
+    def list_swaps(self, remake_id: str | None = None) -> list[SwapRecord]:
+        """Oldest first."""
+        with self._lock:
+            rows = self._db.execute("SELECT data FROM swaps ORDER BY created").fetchall()
+        swaps = [SwapRecord(**json.loads(r[0])) for r in rows]
+        return swaps if remake_id is None else [s for s in swaps if s.remake_id == remake_id]
+
+    def update_swap(self, swap_id: str, **changes: Any) -> SwapRecord:
+        with self._lock:
+            swap = self.get_swap(swap_id)
+            if swap is None:
+                raise KeyError(swap_id)
+            for k, v in changes.items():
+                setattr(swap, k, v)
+            swap.updated_at = time.time()
+            self._save_swap(swap)
+        self._publish(swap)
+        return swap
+
+    def remove_swap(self, swap_id: str) -> None:
+        with self._lock:
+            self._db.execute("DELETE FROM swaps WHERE id = ?", (swap_id,))
+            self._db.commit()
+
     def mark_interrupted(self) -> list[str]:
         """On startup: anything left queued/running by a previous process becomes 'interrupted'."""
         ids = [j.id for j in self.list(limit=10_000) if j.status in ("queued", "running")]
@@ -320,10 +397,10 @@ class JobStore:
             if q in self._subs:
                 self._subs.remove(q)
 
-    def _publish(self, record: JobRecord | SequenceRecord | ShotRecord | OrbitRecord) -> None:
-        """Subscribers get (kind, record) with kind "job", "sequence", "shot" or "orbit"."""
+    def _publish(self, record: JobRecord | SequenceRecord | ShotRecord | OrbitRecord | SwapRecord) -> None:
+        """Subscribers get (kind, record) with kind "job", "sequence", "shot", "orbit" or "swap"."""
         kind = ("sequence" if isinstance(record, SequenceRecord) else "shot" if isinstance(record, ShotRecord)
-                else "orbit" if isinstance(record, OrbitRecord) else "job")
+                else "orbit" if isinstance(record, OrbitRecord) else "swap" if isinstance(record, SwapRecord) else "job")
         self.publish(kind, record.public())
 
     def publish(self, kind: str, payload: dict) -> None:

@@ -25,11 +25,12 @@ VFR = ("this video has a variable frame rate; convert it to a constant rate firs
 
 
 def analyze(video: Path, work: Path | None = None) -> dict[str, Any]:
-    """`{source, shots, handoffs}`: the video's size and length; its shots in order (a shot runs from one cut to
+    """`{source, shots, handoffs, cuts}`: the video's size and length; its shots in order (a shot runs from one cut to
     the next) as `{start, end}` seconds with the frames they cover (`start_frame` included, `end_frame` excluded)
     and `still`, the moment the shot's picture is steadiest; and the gradual hand-offs found inside the shots (a
     dissolve, a whip, smoke) as `{start, end, start_frame, end_frame, kind}`. Those are told, not acted on: the
-    detector takes some camera moves for one, so a shot is never split at one. A variable-rate video is analysed
+    detector takes some camera moves for one, so a shot is never split at one. `cuts` is the first frame after every
+    cut, those too close together to end a shot included. A variable-rate video is analysed
     as a constant-rate copy made in `work` (then `video` names the copy and `notes` says so); without `work` it is
     refused."""
     info = media.probe(video)
@@ -68,7 +69,8 @@ def analyze(video: Path, work: Path | None = None) -> dict[str, Any]:
     shots = [{"start": round(a, 3), "end": round(b, 3), "start_frame": fa, "end_frame": fb,
               "still": round(cuts.stillest(frames.gray, fa, fb, skip) / fps, 3)} for a, b, fa, fb in parts]
     return {"source": {"duration": round(info.duration, 3), "fps": round(fps, 3), "width": info.width,
-                       "height": info.height, "has_audio": info.has_audio}, "shots": shots, "handoffs": handoffs}
+                       "height": info.height, "has_audio": info.has_audio}, "shots": shots, "handoffs": handoffs,
+            "cuts": [c.frame for c in found]}
 
 
 def beats(shots: list[dict[str, float]], most: int = MAX_BEATS, longest: float | None = None) -> list[dict[str, float]]:
