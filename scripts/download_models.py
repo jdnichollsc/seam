@@ -37,7 +37,7 @@ def main() -> int:
     tok = token()
     for key in args.only or [k for k, s in SETS.items() if s.default]:
         s = SETS[key]
-        print(f"{s.label}: " + "; ".join(f"{lic.name} ({lic.url})" for lic in s.licenses))
+        print(f"{s.label}: " + "; ".join(f"{lic.name} ({lic.url})" + (f": {lic.note}" if lic.note else "") for lic in s.licenses))
         for f in s.files:
             if present(root, f):
                 print(f"  ok      {f.folder}/{f.name}")

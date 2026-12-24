@@ -97,7 +97,7 @@ def run_doctor() -> int:
 
 def _check_swap(s) -> None:
     """The person swap is optional: everything here is information, never a failure."""
-    from . import swap, swaprun
+    from . import swaprun
 
     comfyui = os.environ.get("SEAM_COMFYUI_URL", "http://127.0.0.1:8188")
     print(f"  info swap: optional. COMFY_BASE_URL={s.comfy_base_url} SEAM_COMFYUI_URL={comfyui} "
@@ -105,7 +105,7 @@ def _check_swap(s) -> None:
     if why := swaprun.not_local(s):
         print(f"  info swap: {why}")
     info: dict = {}
-    for cls in sorted({n["class_type"] for n in swap.load_graph().values()}):
+    for cls in sorted({n["class_type"] for n in swaprun.sent_graph().values()}):
         found = _get(f"{comfyui}/object_info/{cls}")
         if found is None:
             print(f"  info swap: nodes and model files not checked (no answer from {comfyui})")

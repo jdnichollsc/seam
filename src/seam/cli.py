@@ -233,6 +233,8 @@ def _swap(args: argparse.Namespace) -> int:
 
     import httpx
 
+    from .backend import is_loopback
+
     if not args.consent:
         raise SystemExit("add --consent to confirm that you have the consent of the person in the photo")
     if not args.identity.is_file():
@@ -244,7 +246,7 @@ def _swap(args: argparse.Namespace) -> int:
     if point is not None and len(point) != 2:
         raise SystemExit("--point is X,Y, for example 360,540")
     base = os.environ.get("SEAM_URL", "http://127.0.0.1:7860").rstrip("/")
-    http = httpx.Client(base_url=base, timeout=120)
+    http = httpx.Client(base_url=base, timeout=120, trust_env=not is_loopback(base))  # the photo skips any HTTP_PROXY
 
     def call(method: str, path: str, **kw):
         try:
@@ -264,9 +266,13 @@ def _swap(args: argparse.Namespace) -> int:
         call("POST", "/api/swaps/licenses", json={"accept": True})
     with args.identity.open("rb") as fh:
         photo = call("POST", "/api/uploads", files={"file": (args.identity.name, fh, "image/png")})
-    item = call("POST", "/api/swaps", json={"remake_id": args.remake, "shot": args.shot, "identity": photo["id"],
-                                            "consent": True, "point": point, "recover": args.one_person,
-                                            "prompt": args.prompt, "tier": args.quality, "seed": args.seed})
+    try:
+        item = call("POST", "/api/swaps", json={"remake_id": args.remake, "shot": args.shot, "identity": photo["id"],
+                                                "consent": True, "point": point, "recover": args.one_person,
+                                                "prompt": args.prompt, "tier": args.quality, "seed": args.seed})
+    except SystemExit:  # refused: the photo does not stay behind
+        http.delete(f"/api/uploads/{photo['id']}")
+        raise
     print(f"swap {item['id']} queued (shot {args.shot}; minutes on the GPU)", flush=True)
     while item["status"] in ("queued", "running"):
         time.sleep(3)

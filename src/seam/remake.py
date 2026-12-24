@@ -31,7 +31,7 @@ def analyze(video: Path, work: Path | None = None) -> dict[str, Any]:
     dissolve, a whip, smoke) as `{start, end, start_frame, end_frame, kind}`. Those are told, not acted on: the
     detector takes some camera moves for one, so a shot is never split at one. `cuts` is the first frame after every
     cut, those too close together to end a shot included. A variable-rate video is analysed
-    as a constant-rate copy made in `work` (then `video` names the copy and `notes` says so); without `work` it is
+    as a constant-rate copy made in `work` (then `video` names the copy, `notes` says so and `variable` is True); without `work` it is
     refused."""
     info = media.probe(video)
     if info.duration > MAX_SECONDS + 0.05:
@@ -47,7 +47,7 @@ def analyze(video: Path, work: Path | None = None) -> dict[str, Any]:
         out = analyze(copy)
         why = "has a variable frame rate" if rate is False else "has frame times that could not be read"
         note = f"the video {why}; it was read as a constant {out['source']['fps']:g} fps copy"
-        return {**out, "video": str(copy), "notes": [note, *out.get("notes", [])]}
+        return {**out, "video": str(copy), "variable": rate is False, "notes": [note, *out.get("notes", [])]}
     found, gradual, passing = cuts.handoffs(frames.gray, frames.fps, SHORTEST)
     flash = cuts.flash_frames(frames.fps, SHORTEST)
     # no still from inside a flash or a gradual change of picture

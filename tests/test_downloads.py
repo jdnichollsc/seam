@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from seam import backend as backends, downloads, server, swap
+from seam import backend as backends, downloads, server, swap, swaprun
 from seam.config import Settings
 from seam.doctor import model_files
 from seam.downloads import Downloads, DownloadError, File, ModelSet, fetch
@@ -372,7 +372,7 @@ def test_the_panel_shows_person_swap(seam, monkeypatch: pytest.MonkeyPatch) -> N
     assert row["cloud"]["state"] == "not_offered"
     got = next(x for x in body["sets"] if x["id"] == "swap")
     assert got["label"] == "Person swap" and len(got["files"]) == 7 and len(got["licenses"]) == 3 and not got["accepted"]
-    graph = swap.load_graph()
+    graph = swaprun.sent_graph()
     nodeless = {k: v for k, v in _info(graph, True).items() if not k.startswith("H3")}
     empty = _info(graph, True)
     for node in empty.values():

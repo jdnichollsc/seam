@@ -858,6 +858,7 @@ async def create_remake(file: UploadFile = File(...), footage: bool = False, max
     /api/swaps): then until DELETE /api/remakes/{id}, or 7 days without a swap."""
     if (file.content_type or "") not in VIDEO_TYPES:
         raise HTTPException(400, "a reference is a video: mp4, mov or webm")
+    _engine().purge_remakes()
     rid = "r" + uuid.uuid4().hex[:11]
     folder = settings.data_dir / "remakes" / rid
     folder.mkdir(parents=True)
@@ -896,7 +897,7 @@ def get_remake(remake_id: str) -> dict[str, Any]:
 
 @app.delete("/api/remakes/{remake_id}", status_code=204)
 def delete_remake(remake_id: str) -> None:
-    """The kept video, the draft and its swaps. ComfyUI keeps its own copies in its input and output folders."""
+    """The kept video, the draft with its clips and stills (those no sequence uses) and its swaps. ComfyUI keeps its own copies in its input and output folders."""
     _swap_call(lambda: _engine().remove_remake(remake_id))
 
 
@@ -930,6 +931,15 @@ def _swap_call(action: Any) -> Any:
         raise HTTPException(409, str(e)) from e
     except ValueError as e:
         raise HTTPException(422, str(e)) from e
+    except PermissionError as e:  # Windows does not delete a file that is being played
+        raise HTTPException(409, "one of its files is in use: close it, then delete it again") from e
+
+
+@app.delete("/api/uploads/{upload_id}", status_code=204)
+def delete_upload(upload_id: str) -> None:
+    """An uploaded photo nothing uses, such as that of a swap that was refused; one in use stays."""
+    _upload_path(upload_id)
+    _swap_call(lambda: _engine().forget_upload(upload_id))
 
 
 @app.post("/api/swaps", status_code=201)
@@ -1103,6 +1113,7 @@ def restore_sequence(seq_id: str) -> dict[str, Any]:
 def list_trash() -> dict[str, Any]:
     e = _engine()
     e.purge_trash()
+    e.purge_remakes()
     return {"days": TRASH_DAYS, "jobs": [_job_out(j) for j in e.store.list(limit=200, trashed=True)],
             "sequences": [_seq_out(s, jobs=False) for s in e.store.list_sequences(limit=100, trashed=True)]}
 

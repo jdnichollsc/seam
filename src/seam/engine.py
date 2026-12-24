@@ -1315,16 +1315,27 @@ class Engine:
             self._forget_swap(item)
 
     def _forget_swap(self, item: SwapRecord) -> None:
-        """With `_seq_lock` held. The photo stays when anything else uses it: uploads are shared by content."""
+        """With `_seq_lock` held. The record goes last: a file that is open (Windows) can be deleted on a second try."""
         if item.video:
             (self.settings.outputs_dir / "swaps" / item.video).unlink(missing_ok=True)
+        self._forget_upload(item.identity, item.id)
         self.store.remove_swap(item.id)
-        drafts = (self.settings.data_dir / "remakes").glob("r*/remake.json")
-        if not self.store.mentions(item.identity) and not any(item.identity in d.read_text(encoding="utf-8") for d in drafts):
-            (self.settings.uploads_dir / item.identity).unlink(missing_ok=True)
+
+    def _forget_upload(self, name: str, but: str = "") -> None:
+        """With `_seq_lock` held: delete an upload unless something other than the record or remake `but` uses it.
+        Uploads are shared by content."""
+        drafts = (d for d in (self.settings.data_dir / "remakes").glob("r*/remake.json") if d.parent.name != but)
+        if not self.store.mentions(name, but) and not any(name in d.read_text(encoding="utf-8") for d in drafts):
+            (self.settings.uploads_dir / name).unlink(missing_ok=True)
+
+    def forget_upload(self, name: str) -> None:
+        """Delete an upload nothing uses, such as the photo of a swap that was refused."""
+        with self._seq_lock:
+            self._forget_upload(name)
 
     def remove_remake(self, remake_id: str) -> None:
-        """Delete a remake: the kept video, its draft and its swaps. Sequences made from it hold their own copies."""
+        """Delete a remake: the kept video, its swaps, its draft and the clips and stills cut for it, except those a
+        sequence or a take uses."""
         folder = self.remake_folder(remake_id)
         with self._seq_lock:  # to the end: `create_swap` waits, then finds no remake
             swaps = self.store.list_swaps(remake_id)
@@ -1332,17 +1343,23 @@ class Engine:
                 raise ValueError("a swap of this video is still running; cancel it first")
             for s in swaps:
                 self._forget_swap(s)
+            made = json.loads((folder / "remake.json").read_text(encoding="utf-8"))
+            for name in {s[k] for s in made["draft"]["shots"] for k in ("clip", "first", "last", "image") if s.get(k)}:
+                self._forget_upload(name, remake_id)
+            for source in folder.glob("source.*"):  # before the draft: one that is open leaves a remake to delete again
+                source.unlink()
             shutil.rmtree(folder)
 
     def purge_remakes(self) -> None:
         """Videos kept for swapping go after TRASH_DAYS when nothing was swapped in them; their drafts stay."""
-        used = {s.remake_id for s in self.store.list_swaps()}
-        for source in (self.settings.data_dir / "remakes").glob("r*/source.*"):
-            try:
-                if source.parent.name not in used and source.stat().st_mtime < time.time() - TRASH_DAYS * 86400:
-                    source.unlink()
-            except OSError:  # locked, on Windows: the next start takes it
-                pass
+        with self._seq_lock:
+            used = {s.remake_id for s in self.store.list_swaps() if s.comfy_job_id or s.status in ("queued", "running")}
+            for source in (self.settings.data_dir / "remakes").glob("r*/source.*"):
+                try:
+                    if source.parent.name not in used and source.stat().st_mtime < time.time() - TRASH_DAYS * 86400:
+                        source.unlink()
+                except OSError:  # locked, on Windows: the next purge takes it
+                    pass
 
     def purge_shots(self, everything: bool = False) -> int:
         """Images the trash has held for TRASH_DAYS, or all of them. Shots used in a take are copies, so they stay."""

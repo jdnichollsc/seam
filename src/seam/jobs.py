@@ -157,10 +157,10 @@ class JobStore:
             self._db.execute("CREATE TABLE IF NOT EXISTS swaps (id TEXT PRIMARY KEY, data TEXT NOT NULL, created REAL)")
             self._db.commit()
 
-    def mentions(self, text: str) -> bool:
-        """Whether any record holds `text`: an upload's name, before its file is deleted."""
+    def mentions(self, text: str, but: str = "") -> bool:
+        """Whether any record other than `but` holds `text`: an upload's name, before its file is deleted."""
         with self._lock:
-            return any(self._db.execute(f"SELECT 1 FROM {table} WHERE instr(data, ?) LIMIT 1", (text,)).fetchone()
+            return any(self._db.execute(f"SELECT 1 FROM {table} WHERE instr(data, ?) AND id != ? LIMIT 1", (text, but)).fetchone()
                        for table in ("jobs", "sequences", "shots", "orbits", "swaps"))
 
     # -- persistence ---------------------------------------------------------------------------

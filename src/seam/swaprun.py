@@ -9,7 +9,6 @@ import subprocess
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 import numpy as np
 from PIL import Image
@@ -19,7 +18,6 @@ from . import cuts, media, remake, swap, swapframes
 from .config import Settings
 from .doctor import _listed, model_files
 
-LOOPBACK = ("127.0.0.1", "localhost", "::1")
 MAX_FRAMES = round(swap.MAX_SECONDS * swap.FPS)
 
 
@@ -51,6 +49,8 @@ def offer(found: dict[str, Any], beats: list[dict[str, Any]]) -> tuple[list[dict
     off = "" if same else (f"this video has {len(shots)} shots and the draft joined or split some of them (it has "
                            f"{len(beats)}), so swapping a person is off for it: it needs one shot of the draft per shot "
                            "of the video")
+    if found.get("variable"):  # the frames of the constant-rate copy are not the video's own
+        off = f"swapping a person is off for it: {swapframes.VFR_HINT}"
     out = []
     for i, s in enumerate(shots):
         why = off or why_not(s, found)
@@ -69,16 +69,28 @@ def not_local(settings: Settings) -> str | None:
         return None
     comfyui = os.environ.get("SEAM_COMFYUI_URL", "http://127.0.0.1:8188")
     for name, url in (("COMFY_BASE_URL", settings.comfy_base_url), ("SEAM_COMFYUI_URL", comfyui)):
-        if (urlsplit(url).hostname or "").lower() not in LOOPBACK:
+        if not backends.is_loopback(url):
             return (f"Swapping a person runs only on this computer, and {name} points to another one. "
                     "Set SEAM_ALLOW_REMOTE_SWAP=1 if that machine is yours.")
     return None
 
 
+def sent_graph() -> dict[str, Any]:
+    """The graph as a run sends it (`fill` adds nodes and sets values), to check a ComfyUI against."""
+    return swap.fill(swap.load_graph(), swap.Options(video="", identity="", frames=1, prefix=""))
+
+
 def missing_nodes(info: dict[str, Any]) -> str | None:
     """What ComfyUI lacks to run the graph, in words, from its live node list."""
-    missing = sorted({n["class_type"] for n in swap.load_graph().values()} - set(info))
-    if not missing:
+    graph = sent_graph()
+    missing = sorted({n["class_type"] for n in graph.values()} - set(info))
+    if not missing:  # the nodes are there: do they take the values that are sent?
+        for cls, field in (("H3CharacterSwapPrepareVideo", "resolution"), ("SelectCLIPDevice", "device")):
+            value = next(n["inputs"][field] for n in graph.values() if n["class_type"] == cls)
+            offered = _listed(info, cls, field)
+            if offered is not None and value not in offered:
+                return (f"ComfyUI's {cls} node does not take {field} {value!r}: its version differs from the one Seam uses. "
+                        + (f"Install commit {swap.PACK_COMMIT[:7]} of {swap.PACK_REPO}." if cls.startswith("H3") else "Update ComfyUI."))
         return None
     if any(m.startswith("H3CharacterSwap") for m in missing):
         return (f"ComfyUI does not have the h3_character_swap nodes. Install them from {swap.PACK_REPO} "
@@ -89,7 +101,7 @@ def missing_nodes(info: dict[str, Any]) -> str | None:
 def model_state(info: dict[str, Any]) -> tuple[list[str], list[str]]:
     """(the graph's model files ComfyUI's node list does not offer, the ones it gives no list to check against)."""
     missing, unread = set(), set()
-    for node, field, name in model_files(swap.load_graph()):
+    for node, field, name in model_files(sent_graph()):
         offered = _listed(info, node, field)
         if offered is None:
             unread.add(name)
@@ -159,7 +171,7 @@ def finish(p: Prepared, generated: Path, masks: list[Path], tier: str, dst: Path
     result = swapframes.gray(generated, 0, 10 * MAX_FRAMES, size)  # all of them: a run too long is refused below
     if p.plan.keep is None and len(result) not in (p.frames, p.frames - 1):  # `order` checks the frame-for-frame ones
         raise ValueError(f"the swap came back with {len(result)} frames for the {p.frames} asked for; run it again")
-    frames, note = swapframes.order(p.plan, p.source_frames, len(result))
+    frames, note = swapframes.order(p.plan, p.source_frames, len(result), p.frames)
     notes = [n for n in (p.plan.note, note) if n]
     if p.plan.keep is None:
         notes.append("the model resampled this shot's frames, so its timing was not checked: watch the cut")

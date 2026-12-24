@@ -115,17 +115,22 @@ def frame_diffs(frames: np.ndarray) -> np.ndarray:
 
 
 # -- putting it back -----------------------------------------------------------------------------
-def order(p: Plan, source_frames: int, generated: int) -> tuple[list[int], str]:
+ONE_SHORT = "the swap came back one frame short; its last frame is held"
+
+
+def order(p: Plan, source_frames: int, generated: int, asked: int | None = None) -> tuple[list[int], str]:
     """For each source frame, the generated frame shown there. Frame for frame: a run one short holds its last
-    frame (said in the note); any other count is refused. Resampled: spread evenly."""
+    frame (said in the note); any other count is refused. Resampled: the
+    `asked` frames (default: those that came) spread evenly, a missing last one held the same way."""
     if p.keep is None:
         if generated < 1:
             raise ValueError("the swap came back with no frames")
-        return [min(generated - 1, round(j * generated / source_frames)) for j in range(source_frames)], ""
+        n = asked or generated
+        return [min(generated - 1, round(j * n / source_frames)) for j in range(source_frames)], ONE_SHORT if generated == n - 1 else ""
     sent = len(p.keep)
     if generated not in (sent, sent - 1):
         raise ValueError(f"the swap came back with {generated} frames for the {sent} sent; run it again")
-    note = "the swap came back one frame short; its last frame is held" if generated == sent - 1 else ""
+    note = ONE_SHORT if generated == sent - 1 else ""
     out, k = [], -1
     kept = set(p.keep)
     for j in range(source_frames):
