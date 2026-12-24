@@ -242,6 +242,64 @@ def test_the_photo_goes_with_its_last_use(seam, reel: Path, tmp_path: Path):
     assert not left.exists()  # what a server stopped mid-swap leaves behind
 
 
+def test_deleting_a_remake_takes_its_footage_but_not_what_a_sequence_uses(seam, reel: Path):
+    c, e, _ = seam
+    made = _remake(c, reel)
+    names = {s[k] for s in made["draft"]["shots"] for k in ("clip", "first", "last", "image") if s.get(k)}
+    used = made["draft"]["shots"][0]["clip"]
+    e.store.create({"clip_a": str(e.settings.uploads_dir / used)})
+    assert names <= {p.name for p in e.settings.uploads_dir.iterdir()}
+    assert c.delete(f"/api/remakes/{made['id']}").status_code == 204
+    assert {p.name for p in e.settings.uploads_dir.iterdir()} == {used}
+
+
+def test_a_file_in_use_can_be_deleted_on_a_second_try(seam, reel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    c, e, _ = seam
+    made, photo = _remake(c, reel), _photo(c, tmp_path)
+    item = e.create_swap(made["id"], 1, photo)
+    e.cancel_swap(item.id)
+    unlink, busy = Path.unlink, {photo, "source.mp4"}
+
+    def locked(self: Path, missing_ok: bool = False) -> None:
+        if self.name in busy:
+            raise PermissionError(13, "in use")
+        unlink(self, missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", locked)
+    r = c.delete(f"/api/swaps/{item.id}")
+    assert r.status_code == 409 and "in use" in r.json()["detail"] and e.store.get_swap(item.id)
+    busy.discard(photo)
+    assert c.delete(f"/api/remakes/{made['id']}").status_code == 409 and c.get(f"/api/remakes/{made['id']}").status_code == 200
+    busy.clear()
+    assert c.delete(f"/api/remakes/{made['id']}").status_code == 204
+    assert not list(e.settings.uploads_dir.iterdir())
+
+
+def test_a_refused_photo_can_be_taken_back(seam, reel: Path, tmp_path: Path):
+    c, e, _ = seam
+    made, photo = _remake(c, reel), _photo(c, tmp_path)
+    kept = e.settings.uploads_dir / photo
+    item = e.create_swap(made["id"], 1, photo)
+    assert c.delete(f"/api/uploads/{photo}").status_code == 204 and kept.is_file()  # a swap uses it
+    e.store.remove_swap(item.id)
+    assert c.delete(f"/api/uploads/{photo}").status_code == 204 and not kept.exists()
+    assert c.delete(f"/api/uploads/{photo}").status_code == 404 and c.delete("/api/uploads/..%2Fseam.db").status_code in (400, 404)
+
+
+def test_a_variable_rate_video_is_not_offered(seam):
+    out, off = swaprun.offer({**_found([(0, 48), (48, 96)]), "variable": True}, _beats(0, 48, 96))
+    assert "variable frame rate" in off and not any(s["swappable"] for s in out)
+
+
+def test_what_is_sent_to_this_computer_stays_on_it(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.2:9")
+    here = replace(Settings(), data_dir=tmp_path, comfy_base_url="http://127.0.0.1:8190")
+    http = backends.make_client(here, backends.LOCAL)._low._client
+    assert not http.trust_env and not http.follow_redirects and not http._mounts
+    away = backends.make_client(replace(here, comfy_base_url="http://192.168.1.20:8189"), backends.LOCAL)._low._client
+    assert away.trust_env and away.follow_redirects  # another machine keeps the SDK's own client
+
+
 def test_no_swap_starts_in_a_remake_being_deleted(seam, reel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     c, e, _ = seam
     made, photo = _remake(c, reel), _photo(c, tmp_path)
@@ -293,8 +351,9 @@ def test_a_resampled_shot_must_come_back_whole(tmp_path: Path):
         back = tmp_path / f"{n}.mp4"
         _ffmpeg("-i", str(p.sent), "-frames:v", str(n), "-c:v", "libx264", str(back))
         if n in (48, 47):
-            swaprun.finish(p, back, [], swap.DEFAULT_TIER, tmp_path / "done.mp4", tmp_path / "w")
+            notes = swaprun.finish(p, back, [], swap.DEFAULT_TIER, tmp_path / "done.mp4", tmp_path / "w")
             assert len(sf.clock(tmp_path / "done.mp4").times) == 50
+            assert any("one frame short" in x for x in notes) == (n == 47)
         else:
             with pytest.raises(ValueError, match=f"{n} frames for the 48 asked"):
                 swaprun.finish(p, back, [], swap.DEFAULT_TIER, tmp_path / "done.mp4", tmp_path / "w")

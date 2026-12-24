@@ -12,6 +12,8 @@ from typing import Any
 import httpx
 from mcp.server.mcpserver import Context, Image, MCPServer
 
+from .backend import is_loopback
+
 BASE = os.environ.get("SEAM_URL", "http://127.0.0.1:7860").rstrip("/")
 TERMINAL = {"succeeded", "failed", "cancelled", "interrupted"}
 SEQ_TERMINAL = {"succeeded", "failed", "cancelled"}
@@ -37,14 +39,14 @@ server = MCPServer(
 
 
 async def _req(method: str, path: str, **kw: Any) -> Any:
-    async with httpx.AsyncClient(base_url=BASE, timeout=60) as c:
+    async with httpx.AsyncClient(base_url=BASE, timeout=60, trust_env=not is_loopback(BASE)) as c:
         try:
             r = await c.request(method, path, **kw)
         except httpx.ConnectError as e:
             raise RuntimeError(f"Seam server not reachable at {BASE} — start it with `seam serve`.") from e
         if r.status_code >= 400:
             raise RuntimeError(f"{method} {path} → {r.status_code}: {r.text[:400]}")
-        return r.json()
+        return r.json() if r.content else None
 
 
 VIDEO_TYPES = {".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm"}
@@ -249,12 +251,18 @@ async def swap_person(remake_id: str, shot: int, photo: str, consent: bool, poin
     they are found again where tracking loses them. quality: 768, or 480 for a faster preview.
     Then get_swap until it finishes; its `file` can take that shot's place in create_sequence.
     """
+    if not consent:  # before the photo is uploaded
+        raise ValueError("ask the user whether the person in the photo agreed; consent=True only on their yes")
     up = await _upload(photo, "a")
     if up.get("clip"):
         raise ValueError("photo is an image of the new person, not a video")
-    return await _req("POST", "/api/swaps", json={"remake_id": remake_id, "shot": shot, "identity": up["id"],
-                                                  "consent": consent, "point": point, "recover": one_person,
-                                                  "prompt": prompt, "tier": quality, "seed": seed})
+    try:
+        return await _req("POST", "/api/swaps", json={"remake_id": remake_id, "shot": shot, "identity": up["id"],
+                                                      "consent": consent, "point": point, "recover": one_person,
+                                                      "prompt": prompt, "tier": quality, "seed": seed})
+    except RuntimeError:  # refused: the photo does not stay behind
+        await _req("DELETE", f"/api/uploads/{up['id']}")
+        raise
 
 
 @server.tool()

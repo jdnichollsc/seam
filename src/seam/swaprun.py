@@ -9,7 +9,6 @@ import subprocess
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 import numpy as np
 from PIL import Image
@@ -18,7 +17,6 @@ from . import backend as backends
 from . import cuts, media, remake, swap, swapframes
 from .config import Settings
 
-LOOPBACK = ("127.0.0.1", "localhost", "::1")
 MAX_FRAMES = round(swap.MAX_SECONDS * swap.FPS)
 
 
@@ -50,6 +48,8 @@ def offer(found: dict[str, Any], beats: list[dict[str, Any]]) -> tuple[list[dict
     off = "" if same else (f"this video has {len(shots)} shots and the draft joined or split some of them (it has "
                            f"{len(beats)}), so swapping a person is off for it: it needs one shot of the draft per shot "
                            "of the video")
+    if found.get("variable"):  # the frames of the constant-rate copy are not the video's own
+        off = f"swapping a person is off for it: {swapframes.VFR_HINT}"
     out = []
     for i, s in enumerate(shots):
         why = off or why_not(s, found)
@@ -68,7 +68,7 @@ def not_local(settings: Settings) -> str | None:
         return None
     comfyui = os.environ.get("SEAM_COMFYUI_URL", "http://127.0.0.1:8188")
     for name, url in (("COMFY_BASE_URL", settings.comfy_base_url), ("SEAM_COMFYUI_URL", comfyui)):
-        if (urlsplit(url).hostname or "").lower() not in LOOPBACK:
+        if not backends.is_loopback(url):
             return (f"Swapping a person runs only on this computer, and {name} points to another one. "
                     "Set SEAM_ALLOW_REMOTE_SWAP=1 if that machine is yours.")
     return None
@@ -139,7 +139,7 @@ def finish(p: Prepared, generated: Path, masks: list[Path], tier: str, dst: Path
     result = swapframes.gray(generated, 0, 10 * MAX_FRAMES, size)  # all of them: a run too long is refused below
     if p.plan.keep is None and len(result) not in (p.frames, p.frames - 1):  # `order` checks the frame-for-frame ones
         raise ValueError(f"the swap came back with {len(result)} frames for the {p.frames} asked for; run it again")
-    frames, note = swapframes.order(p.plan, p.source_frames, len(result))
+    frames, note = swapframes.order(p.plan, p.source_frames, len(result), p.frames)
     notes = [n for n in (p.plan.note, note) if n]
     if p.plan.keep is None:
         notes.append("the model resampled this shot's frames, so its timing was not checked: watch the cut")
