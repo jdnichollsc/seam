@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from . import backend as backends
+from . import swaprun
 from .config import Settings
 from .doctor import _choices, model_files
 from .workflows import WorkflowSpec
@@ -132,6 +133,19 @@ def state(spec: WorkflowSpec, backend: str, info: dict[str, Any] | None) -> tupl
     if reason == "ComfyUI does not have its nodes":
         return "needs_nodes", "update ComfyUI or install the node pack; downloading weights does not fix it"
     return "not_offered", reason
+
+
+def swap_state(info: dict[str, Any] | None) -> tuple[str, str]:
+    """The person swap's (state, reason) on your GPU. Missing files win over missing nodes, so they can be fetched."""
+    if info is None:
+        return "not_checked", "not checked"
+    nodes = swaprun.missing_nodes(info)
+    missing, unread = swaprun.model_state(info)
+    if missing:
+        return "missing", nodes or ""
+    if nodes:
+        return "needs_nodes", nodes
+    return ("not_checked", "not checked") if unread else ("ready", "")
 
 
 def cached_info(settings: Settings, backend: str) -> dict[str, Any] | None:

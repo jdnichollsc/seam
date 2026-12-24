@@ -94,3 +94,15 @@ def test_doctor_reports_an_unreachable_comfyui_once(monkeypatch, tmp_path: Path,
     assert _run(monkeypatch, tmp_path, set(), get=lambda url: None) == 1
     out = capsys.readouterr().out
     assert out.count("FAIL ComfyUI reachable") == 1 and "download_models" not in out
+
+
+def test_doctor_reports_the_person_swap_and_never_fails_on_it(monkeypatch, tmp_path: Path, capsys) -> None:
+    monkeypatch.delenv("SEAM_COMFYUI_URL", raising=False)
+    fake = _fake_comfy(_files("l25", "describe"))
+    no_pack = lambda url: {} if "/H3CharacterSwap" in url else fake(url)  # noqa: E731
+    assert _run(monkeypatch, tmp_path, set(), get=no_pack) == 0  # no swap nodes, no swap files
+    out = capsys.readouterr().out
+    assert "COMFY_BASE_URL=" in out and "SEAM_COMFYUI_URL=http://127.0.0.1:8188" in out
+    assert "h3_character_swap nodes" in out and "seam_swap_*, in its input and output folders" in out
+    assert "swap model files not installed" in out and "h3_character_swap_v1.5.safetensors" in out
+    assert "download_models.py --models-dir <ComfyUI>/models --only swap" in out

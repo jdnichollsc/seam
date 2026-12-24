@@ -28,7 +28,7 @@ from . import media, receipt, remake, shotgen, swap, swaprun
 from . import backend as backends
 from . import models as model_status
 from .config import PACKAGE_DIR, get_settings
-from .downloads import SETS, Downloads, set_for
+from .downloads import SETS, Downloads, record_acceptance, set_for, swap_licenses
 from . import agent, catalog
 from .engine import ORBIT_FRAMES, TRASH_DAYS, BackendChanged, Engine, SequenceBusy, ShotsUnavailable, SwapUnavailable, TakeInUse, TransitionRequest, store_clip, store_upload
 from .jobs import JobStore
@@ -368,6 +368,10 @@ def list_downloads() -> dict[str, Any]:
             models.append({"id": spec.model, "label": spec.label, "kind": spec.kind, "feature": feature,
                            "set": ms.id if ms else None, "local": {"state": ls, "reason": lr},
                            "cloud": {"state": cs, "reason": cr}})
+    state, reason = model_status.swap_state(local)  # not in the catalog: its graph is filled in per shot
+    models.append({"id": "swap", "label": SETS["swap"].label, "kind": "local", "feature": "swap", "set": "swap",
+                   "local": {"state": state, "reason": reason},
+                   "cloud": {"state": "not_offered", "reason": "swapping a person runs only on your own ComfyUI"}})
     d = _downloads()
     blocker = _download_blocker()
     sets = d.listing()
@@ -953,7 +957,19 @@ def create_swap(body: SwapIn) -> dict[str, Any]:
 @app.get("/api/swaps")
 def list_swaps(remake_id: str | None = None) -> dict[str, Any]:
     e = _engine()
-    return {"swaps": [_swap_out(s) for s in e.store.list_swaps(remake_id)], "unavailable": e.swap_unavailable()}
+    return {"swaps": [_swap_out(s) for s in e.store.list_swaps(remake_id)], "unavailable": e.swap_unavailable(),
+            "licenses": swap_licenses(e.settings.data_dir)}
+
+
+@app.post("/api/swaps/licenses")
+def accept_swap_licenses(body: Accept) -> dict[str, Any]:
+    """Record that the person swap's model licenses were accepted, for weights installed another way too."""
+    e = _engine()
+    if not body.accept:
+        raise HTTPException(422, "accept the licenses first (accept: true)")
+    if not swap_licenses(e.settings.data_dir)["accepted"]:
+        record_acceptance(e.settings.data_dir, SETS["swap"])
+    return swap_licenses(e.settings.data_dir)
 
 
 @app.get("/api/swaps/{swap_id}")

@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from seam import backend as backends, downloads, server
+from seam import backend as backends, downloads, server, swap, swaprun
 from seam.config import Settings
 from seam.doctor import model_files
 from seam.downloads import Downloads, DownloadError, File, ModelSet, fetch
@@ -54,6 +54,15 @@ def test_every_graph_file_has_a_set() -> None:
         s = downloads.set_for(model)
         assert s is not None, model
         assert needed <= {f.name for f in s.files}, (model, needed - {f.name for f in s.files})
+
+
+def test_the_swap_set_is_the_swap_graphs_files() -> None:
+    s = downloads.SETS["swap"]
+    graph = swap.load_graph()
+    assert {(f.folder, f.name) for f in s.files} >= {("vae", "minimax_h3_video_vae_fp16.safetensors")}
+    assert {f.name for f in s.files} == {name for _node, _field, name in model_files(graph)} and len(s.files) == 7
+    assert len(set(s.files) & set(downloads.SETS["orbit"].files)) == 3 and not s.default and not s.gated
+    assert [x.name for x in s.licenses] == ["MiniMax H3 Community License", "SAM License", "Apache 2.0"]
 
 
 def test_only_hugging_face_urls_and_defaults() -> None:
@@ -225,7 +234,7 @@ def test_panel_lists_every_feature_and_both_backends(seam) -> None:
     body = client.get("/api/downloads").json()
     assert body["blocker"] is None
     features = {m["feature"] for m in body["models"]}
-    assert features == {"transitions", "shots", "orbit"}
+    assert features == {"transitions", "shots", "orbit", "swap"}
     orbit = next(m for m in body["models"] if m["id"] == "orbit")
     assert orbit["set"] == "orbit" and orbit["cloud"]["state"] == "not_offered"
     assert orbit["local"]["state"] == "not_checked"
@@ -353,6 +362,25 @@ def test_panel_states_ready_missing_needs_nodes(seam, monkeypatch: pytest.Monkey
         orbit = next(m for m in client.get("/api/downloads").json()["models"] if m["id"] == "orbit")
         states[name] = orbit["local"]["state"]
     assert states == {"ready": "ready", "missing": "missing", "needs_nodes": "needs_nodes"}
+
+
+def test_the_panel_shows_person_swap(seam, monkeypatch: pytest.MonkeyPatch) -> None:
+    client, _s = seam
+    body = client.get("/api/downloads").json()
+    row = next(m for m in body["models"] if m["feature"] == "swap")
+    assert (row["label"], row["set"], row["local"]["state"]) == ("Person swap", "swap", "not_checked")
+    assert row["cloud"]["state"] == "not_offered"
+    got = next(x for x in body["sets"] if x["id"] == "swap")
+    assert got["label"] == "Person swap" and len(got["files"]) == 7 and len(got["licenses"]) == 3 and not got["accepted"]
+    graph = swaprun.sent_graph()
+    nodeless = {k: v for k, v in _info(graph, True).items() if not k.startswith("H3")}
+    empty = _info(graph, True)
+    for node in empty.values():
+        node["input"]["required"] = {field: [[]] for field in node["input"]["required"]}
+    for info, state in ((_info(graph, True), "ready"), (empty, "missing"), (nodeless, "needs_nodes")):
+        monkeypatch.setattr(server.model_status, "object_info", lambda _s, b, *_a, info=info, **_k: info if b == backends.LOCAL else None)
+        row = next(m for m in client.get("/api/downloads").json()["models"] if m["feature"] == "swap")
+        assert row["local"]["state"] == state
 
 
 def test_remaining_counts_parts(seam) -> None:

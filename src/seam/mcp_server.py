@@ -239,7 +239,8 @@ async def analyze_video(path: str, footage: bool = False, max_beats: int = 8) ->
 
 @server.tool()
 async def swap_person(remake_id: str, shot: int, photo: str, consent: bool, point: list[float] | None = None,
-                      one_person: bool = False, prompt: str = "", quality: str = "768", seed: int | None = None) -> dict[str, Any]:
+                      one_person: bool = False, prompt: str = "", quality: str = "768", seed: int | None = None,
+                      accept_licenses: bool = False) -> dict[str, Any]:
     """Queue the same shot with another person: the video's performance, camera, timing and sound stay. Minutes per
     shot, only on the user's own ComfyUI (never Comfy Cloud).
 
@@ -250,7 +251,16 @@ async def swap_person(remake_id: str, shot: int, photo: str, consent: bool, poin
     first frame; without it the largest person is replaced. one_person: True when the shot has a single person, so
     they are found again where tracking loses them. quality: 768, or 480 for a faster preview.
     Then get_swap until it finishes; its `file` can take that shot's place in create_sequence.
+    The first swap also needs the model licenses accepted: until then this queues nothing and returns `licenses`.
+    Show them to the user; accept_licenses: True only after the user has said yes to them, in this conversation.
+    It is not the photo's consent.
     """
+    if accept_licenses:
+        await _req("POST", "/api/swaps/licenses", json={"accept": True})
+    elif not (licenses := (await _req("GET", "/api/swaps"))["licenses"])["accepted"]:
+        return {"queued": False, "licenses": licenses["items"],
+                "next": "show the user these licenses with their links and notes and ask for a yes; "
+                        "then call swap_person again with accept_licenses=True"}
     if not consent:  # before the photo is uploaded
         raise ValueError("ask the user whether the person in the photo agreed; consent=True only on their yes")
     up = await _upload(photo, "a")

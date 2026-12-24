@@ -30,14 +30,19 @@ def required_workflows(presets, default_model: str, statuses: tuple[str, ...]) -
     return {p.model or default_model for p in presets.values() if p.status in statuses} | {"describe"}
 
 
-def _choices(info: dict | None, node: str, field: str) -> list:
+def _listed(info: dict | None, node: str, field: str) -> list | None:
+    """What the node offers for the input; None when there is no list to read (an empty one is a real answer)."""
     spec = {**info.get(node, {}).get("input", {}).get("required", {}),
             **info.get(node, {}).get("input", {}).get("optional", {})}.get(field) if info else None
     if isinstance(spec, list) and spec and isinstance(spec[0], list):
         return spec[0]
     if isinstance(spec, list) and len(spec) > 1 and isinstance(spec[1], dict):
         return spec[1].get("options", [])
-    return []
+    return None
+
+
+def _choices(info: dict | None, node: str, field: str) -> list:
+    return _listed(info, node, field) or []
 
 
 def _get(url: str, headers: dict[str, str] | None = None) -> dict | None:
@@ -77,6 +82,7 @@ def run_doctor() -> int:
               "start ComfyUI, then `comfy-api-proxy start` (or `seam backend cloud` for Comfy Cloud)")
         _check_comfyui(s, presets, check)
 
+    _check_swap(s)
     needed = required_workflows(presets, s.model, Engine.exposed_statuses())
     for model in sorted(needed):
         check(not missing_slots(load_spec(s.workflows_dir, model)), f"{model}: workflow slot map matches the graph",
@@ -87,6 +93,35 @@ def run_doctor() -> int:
           "cd web && npm install && npm run build")
     print("ready" if ok else "not ready - fix the items above")
     return 0 if ok else 1
+
+
+def _check_swap(s) -> None:
+    """The person swap is optional: everything here is information, never a failure."""
+    from . import swaprun
+
+    comfyui = os.environ.get("SEAM_COMFYUI_URL", "http://127.0.0.1:8188")
+    print(f"  info swap: optional. COMFY_BASE_URL={s.comfy_base_url} SEAM_COMFYUI_URL={comfyui} "
+          "(the proxy at the first is assumed to run on the ComfyUI at the second)")
+    if why := swaprun.not_local(s):
+        print(f"  info swap: {why}")
+    info: dict = {}
+    for cls in sorted({n["class_type"] for n in swaprun.sent_graph().values()}):
+        found = _get(f"{comfyui}/object_info/{cls}")
+        if found is None:
+            print(f"  info swap: nodes and model files not checked (no answer from {comfyui})")
+            break
+        info.update(found)
+    else:
+        print(f"  info swap nodes: {swaprun.missing_nodes(info) or 'installed'}")
+        missing, unread = swaprun.model_state(info)
+        if missing:
+            print(f"  info swap model files not installed: {', '.join(missing)} (get Person swap in the Models panel, "
+                  f"or `{command('swap')}`)")
+        if unread:
+            print(f"  info swap model files not checked: {', '.join(unread)}")
+        if not (missing or unread):
+            print("  info swap model files: installed")
+    print("  info swap: ComfyUI keeps its own copies, named seam_swap_*, in its input and output folders")
 
 
 def _check_cloud(s, presets, check) -> None:
