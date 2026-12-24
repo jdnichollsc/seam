@@ -68,6 +68,21 @@ GEMMA = License("Gemma Terms of Use", "https://ai.google.dev/gemma/terms")
 APACHE = License("Apache 2.0", "https://www.apache.org/licenses/LICENSE-2.0")
 MINIMAX = License("MiniMax H3 Community License", f"{HF}/Comfy-Org/MiniMax-H3", "read its terms before commercial use")
 
+# the person swap: MiniMax's own text (the grant is territorial, so it is the thing to read), SAM, and the Turbo LoRA
+MINIMAX_SWAP = License("MiniMax H3 Community License", f"{HF}/MiniMaxAI/MiniMax-H3/blob/main/LICENSE",
+                       "read it first: its grant excludes the US, EU, UK and South Korea, and restricts some uses")
+SAM = License("SAM License", f"{HF}/Comfy-Org/sam3.1/blob/main/LICENSE")
+# the revision whose model card says Apache-2.0; the same bytes on main are now labelled MiniMax H3
+TURBO_REPO = f"{HF}/lightx2v/Minimax-h3-Turbo"
+TURBO_REV = "3ec17a324ced54151364f24f8b5fb6bf7e26414f"
+APACHE_TURBO = License("Apache 2.0", f"{TURBO_REPO}/blob/{TURBO_REV}/README.md",
+                       "the Turbo LoRA at the revision fetched; its repository now states the MiniMax H3 license")
+
+# shared by the orbit and the person swap
+H3_REF2VA = File("diffusion_models", f"{HF}/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors", 20970379616)
+H3_TEXT = File("text_encoders", f"{HF}/Comfy-Org/MiniMax-H3/resolve/main/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors", 15687142551)
+H3_AUDIO_VAE = File("vae", f"{HF}/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors", 605254808)
+
 SETS: dict[str, ModelSet] = {s.id: s for s in (
     ModelSet("l25", "LTX-2.5 (the default transition model, the shot reader and the chat)", ("l25", "chat", "describe"), (
         File("diffusion_models", f"{HF}/Lightricks/LTX-2.5/resolve/main/diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors", 21504034224, True),
@@ -107,12 +122,21 @@ SETS: dict[str, ModelSet] = {s.id: s for s in (
         File("vae", f"{HF}/Comfy-Org/MiniMax-H3-Image/resolve/main/vae/minimax_h3_image_vae_fp16.safetensors", 1168505312),
     ), (License("MiniMax H3 Image Community License", f"{HF}/MiniMaxAI/MiniMax-H3-Image", "read its terms before commercial use"),)),
     ModelSet("orbit", "MiniMax-H3 Ref2VA + ORB360 (360° orbit)", ("orbit",), (
-        File("diffusion_models", f"{HF}/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors", 20970379616),
-        File("text_encoders", f"{HF}/Comfy-Org/MiniMax-H3/resolve/main/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors", 15687142551),
+        H3_REF2VA,
+        H3_TEXT,
         File("vae", f"{HF}/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_video_vae_int8_convrot.safetensors", 2811065184),
-        File("vae", f"{HF}/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors", 605254808),
+        H3_AUDIO_VAE,
         File("loras", f"{HF}/MATLOWAI/MiniMax-H3-ORB360-CardSpin/resolve/main/minimax_h3_orb360_step1500.safetensors", 596450168),
     ), (MINIMAX, License("MiniMax H3 Community License (ORB360 LoRA)", f"{HF}/MATLOWAI/MiniMax-H3-ORB360-CardSpin"))),
+    ModelSet("swap", "Person swap", ("swap",), (
+        H3_REF2VA,
+        H3_TEXT,
+        H3_AUDIO_VAE,
+        File("vae", f"{HF}/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_video_vae_fp16.safetensors", 5207808496),
+        File("checkpoints", f"{HF}/Comfy-Org/sam3.1/resolve/main/checkpoints/sam3.1_multiplex_fp16.safetensors", 1745546848),
+        File("loras", f"{HF}/akatz-ai/MiniMax-H3-Character-Swap-LoRA/resolve/main/h3_character_swap_v1.5.safetensors", 155110792),
+        File("loras", f"{TURBO_REPO}/resolve/{TURBO_REV}/minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors", 1956193000),
+    ), (MINIMAX_SWAP, SAM, APACHE_TURBO)),
 )}
 
 
@@ -236,13 +260,38 @@ def fetch(f: File, dst: Path, tok: str | None, on_progress: Callable[[int], None
     part.replace(dst)
 
 
+_records_lock = threading.Lock()
+
+
+def acceptances(data_dir: Path) -> list[dict[str, Any]]:
+    try:
+        return json.loads((data_dir / "licenses.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+
+
+def record_acceptance(data_dir: Path, s: ModelSet) -> None:
+    with _records_lock:
+        records = acceptances(data_dir)
+        records.append({"set": s.id, "licenses": [{"name": lic.name, "url": lic.url} for lic in s.licenses],
+                        "files": [f.url for f in s.files], "accepted_at": time.time()})
+        data_dir.mkdir(parents=True, exist_ok=True)
+        (data_dir / "licenses.json").write_text(json.dumps(records, indent=1), encoding="utf-8")
+
+
+def swap_licenses(data_dir: Path) -> dict[str, Any]:
+    """The person swap's licenses, and whether they were accepted here (accepting its download counts)."""
+    return {"accepted": any(a.get("set") == "swap" for a in acceptances(data_dir)),
+            "items": [{"name": lic.name, "url": lic.url, "note": lic.note} for lic in SETS["swap"].licenses]}
+
+
 class Downloads:
     """One set at a time, on a thread; state goes out as "download" events."""
 
     def __init__(self, models_dir: Path | None, data_dir: Path, publish: Callable[[str, dict[str, Any]], None],
                  on_done: Callable[[], None] | None = None, opener: urllib.request.OpenerDirector | None = None) -> None:
         self.root = models_dir
-        self.licenses_file = data_dir / "licenses.json"
+        self.data_dir = data_dir
         self._publish = publish
         self._on_done = on_done
         self._opener = opener
@@ -251,14 +300,8 @@ class Downloads:
         self._cancel = threading.Event()
         self.thread: threading.Thread | None = None
 
-    def _accepted(self) -> list[dict[str, Any]]:
-        try:
-            return json.loads(self.licenses_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return []
-
     def listing(self) -> list[dict[str, Any]]:
-        accepted = {a.get("set") for a in self._accepted()}
+        accepted = {a.get("set") for a in acceptances(self.data_dir)}
         with self._lock:
             state = dict(self._state) if self._state else None
         out = []
@@ -303,7 +346,7 @@ class Downloads:
             self._cancel.clear()
             self._state = {"set": s.id, "status": "running", "file": None, "done": 0,
                            "total": sum(f.size for f in files), "error": None}
-        self._record(s)
+        record_acceptance(self.data_dir, s)
         self._emit()
         self.thread = threading.Thread(target=self._run, args=(files, tok), daemon=True)
         self.thread.start()
@@ -314,13 +357,6 @@ class Downloads:
         except DownloadError:
             return 0
         return min(part.stat().st_size, f.size) if part.is_file() else 0
-
-    def _record(self, s: ModelSet) -> None:
-        records = self._accepted()
-        records.append({"set": s.id, "licenses": [{"name": lic.name, "url": lic.url} for lic in s.licenses],
-                        "files": [f.url for f in s.files], "accepted_at": time.time()})
-        self.licenses_file.parent.mkdir(parents=True, exist_ok=True)
-        self.licenses_file.write_text(json.dumps(records, indent=1), encoding="utf-8")
 
     def cancel(self, set_id: str) -> bool:
         with self._lock:

@@ -17,6 +17,7 @@ from PIL import Image
 from . import backend as backends
 from . import cuts, media, remake, swap, swapframes
 from .config import Settings
+from .doctor import _listed, model_files
 
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
 MAX_FRAMES = round(swap.MAX_SECONDS * swap.FPS)
@@ -83,6 +84,25 @@ def missing_nodes(info: dict[str, Any]) -> str | None:
         return (f"ComfyUI does not have the h3_character_swap nodes. Install them from {swap.PACK_REPO} "
                 f"(commit {swap.PACK_COMMIT[:7]}, folder worker_nodes/h3_character_swap) into custom_nodes, then restart ComfyUI.")
     return f"ComfyUI does not have the node(s) {', '.join(missing)}. Update ComfyUI."
+
+
+def model_state(info: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """(the graph's model files ComfyUI's node list does not offer, the ones it gives no list to check against)."""
+    missing, unread = set(), set()
+    for node, field, name in model_files(swap.load_graph()):
+        offered = _listed(info, node, field)
+        if offered is None:
+            unread.add(name)
+        elif name not in offered:
+            missing.add(name)
+    return sorted(missing), sorted(unread)
+
+
+def missing_files(info: dict[str, Any]) -> str | None:
+    if missing := model_state(info)[0]:
+        return (f"ComfyUI does not list the swap model file(s) {', '.join(missing)}. "
+                "Get them from the Models panel (Person swap).")
+    return None
 
 
 # -- the clip that is sent -----------------------------------------------------------------------

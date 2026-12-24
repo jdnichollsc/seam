@@ -23,7 +23,7 @@ from . import models as model_status
 from . import describe as shots
 from . import media, receipt, shotgen, swap, swaprun
 from .config import Settings
-from .downloads import command, set_for
+from .downloads import command, set_for, swap_licenses
 from .describe import ShotText
 from .jobs import JobRecord, JobStore, OrbitRecord, SequenceRecord, ShotRecord, SwapRecord
 from .presets import NO_EFFECT, Preset, load_presets, render_prompt
@@ -1173,13 +1173,16 @@ class Engine:
         if why := swaprun.not_local(self.settings):
             return why
         info = model_status.object_info(self.settings, backends.LOCAL, refresh=refresh)
-        return swaprun.missing_nodes(info) if info else None
+        return (swaprun.missing_nodes(info) or swaprun.missing_files(info)) if info else None
 
     def create_swap(self, remake_id: str, shot: int, identity: str, prompt: str = "", point: list[float] | None = None,
                     recover: bool = False, tier: str = swap.DEFAULT_TIER, seed: int | None = None) -> SwapRecord:
         """Replace the person in one source shot of a footage remake. `identity`: an uploaded photo's name."""
         if self.swap_unavailable() and (why := self.swap_unavailable(refresh=True)):  # the nodes may be installed by now
             raise SwapUnavailable(why)
+        if not swap_licenses(self.settings.data_dir)["accepted"]:  # also for weights installed another way
+            raise SwapUnavailable("accept the person swap's model licenses first: they are listed by GET /api/swaps "
+                                  "(`seam swap --accept-licenses`, or accept_licenses in swap_person)")
         if tier not in swap.TIERS:
             raise ValueError(f"tier is one of {', '.join(swap.TIERS)}")
         with self._seq_lock:  # a remake being deleted or purged takes no new swap
