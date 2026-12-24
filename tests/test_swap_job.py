@@ -294,7 +294,7 @@ def test_a_refused_photo_can_be_taken_back(seam, reel: Path, tmp_path: Path):
     assert c.delete(f"/api/uploads/{photo}").status_code == 204 and kept.is_file()  # a swap uses it
     e.store.remove_swap(item.id)
     assert c.delete(f"/api/uploads/{photo}").status_code == 204 and not kept.exists()
-    assert c.delete(f"/api/uploads/{photo}").status_code == 404 and c.delete("/api/uploads/..%2Fseam.db").status_code in (400, 404)
+    assert c.delete(f"/api/uploads/{photo}").status_code == 404 and c.delete("/api/uploads/seam.db").status_code == 400
 
 
 def test_a_variable_rate_video_is_not_offered(seam):
