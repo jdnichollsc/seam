@@ -7,6 +7,7 @@ import json
 import os
 import queue
 import random
+import re
 import shutil
 import tempfile
 import threading
@@ -20,11 +21,11 @@ from comfy_sdk import Comfy, Progress, StatusChange
 from . import backend as backends
 from . import models as model_status
 from . import describe as shots
-from . import media, receipt, shotgen
+from . import media, receipt, shotgen, swap, swaprun
 from .config import Settings
 from .downloads import command, set_for
 from .describe import ShotText
-from .jobs import JobRecord, JobStore, OrbitRecord, SequenceRecord, ShotRecord
+from .jobs import JobRecord, JobStore, OrbitRecord, SequenceRecord, ShotRecord, SwapRecord
 from .presets import NO_EFFECT, Preset, load_presets, render_prompt
 from .workflows import WorkflowSpec, build, load_catalog, load_image_models, load_spec
 
@@ -39,6 +40,9 @@ CLOUD_GRACE_S = 30.0
 SEQ = "seq:"  # worker queue items for sequences (reconcile/join), next to plain job ids
 SHOT = "shot:"  # and for shot generations: one queue, so the GPU is never shared
 ORBIT = "orbit:"  # and for 360° orbits of a shot image
+SWAP = "swap:"  # and for the person swapped in one shot of a remake
+SWAP_TIMEOUT_S = 3600.0  # a 10 s shot takes far longer than a transition, and the first run loads every model
+REMAKE_ID = re.compile(r"^r[0-9a-f]{11}$")
 ORBIT_FRAMES = 124  # one clockwise turn at 24 fps (ORB360)
 # sizes ORB360 was seen to work at, by aspect (width / height at least): landscape, square, portrait
 ORBIT_SIZES = ((1.2, (1152, 768)), (0.85, (800, 800)), (0.0, (832, 1024)))
@@ -53,6 +57,10 @@ class TakeInUse(ValueError):
 
 class ShotsUnavailable(ValueError):
     """Shots can't generate on this backend or install; the message says why."""
+
+
+class SwapUnavailable(ValueError):
+    """Swaps can't run here; the message says why."""
 
 
 class BackendChanged(ValueError):
@@ -110,6 +118,8 @@ class Engine:
         self.settings.ensure_dirs()
         self.purge_trash()
         self.purge_shots()
+        self.purge_remakes()
+        shutil.rmtree(self.settings.data_dir / "swap_work", ignore_errors=True)  # photos and clips a stop left behind
         for job in self.store.list(limit=10_000):
             if job.status in ("queued", "running"):
                 if job.comfy_job_id:  # re-attach instead of resubmitting
@@ -137,6 +147,15 @@ class Engine:
                 else:
                     error = SUBMIT_UNKNOWN if orbit.submitting_at else "server restarted before submission"
                     self.store.update_orbit(orbit.id, status="interrupted", error=error)
+        for item in self.store.list_swaps():
+            if item.status in ("queued", "running"):
+                if item.comfy_job_id:
+                    self._queue.put(SWAP + item.id)
+                else:
+                    error = ("server restarted while sending the swap to ComfyUI; it may still be rendering there: "
+                             "check ComfyUI's queue before running it again" if item.submitting_at
+                             else "server restarted before submission")
+                    self.store.update_swap(item.id, status="interrupted", error=error)
         self._worker.start()
 
     # -- backends -------------------------------------------------------------------------------
@@ -1135,6 +1154,210 @@ class Engine:
         work = Path(tempfile.mkdtemp(dir=self.settings.outputs_dir))
         return media.frame_n(video, frame, work / f"{done[-1].id}_{frame}.png")
 
+    # -- swaps ----------------------------------------------------------------------------------
+    def remake_folder(self, remake_id: str) -> Path:
+        folder = self.settings.data_dir / "remakes" / remake_id
+        if not REMAKE_ID.match(remake_id) or not (folder / "remake.json").is_file():
+            raise KeyError(remake_id)
+        return folder
+
+    def _remake_source(self, remake_id: str) -> Path:
+        source = next(iter(self.remake_folder(remake_id).glob("source.*")), None)
+        if source is None:
+            raise ValueError("Seam no longer has this video, or it had no shot to swap: open it again with its own footage")
+        return source
+
+    def swap_unavailable(self, refresh: bool = False) -> str | None:
+        """Why the person in a shot can't be swapped here, in words; None when it can or ComfyUI could not be asked.
+        `refresh`: ask ComfyUI again instead of using the node list of up to 5 minutes ago."""
+        if why := swaprun.not_local(self.settings):
+            return why
+        info = model_status.object_info(self.settings, backends.LOCAL, refresh=refresh)
+        return swaprun.missing_nodes(info) if info else None
+
+    def create_swap(self, remake_id: str, shot: int, identity: str, prompt: str = "", point: list[float] | None = None,
+                    recover: bool = False, tier: str = swap.DEFAULT_TIER, seed: int | None = None) -> SwapRecord:
+        """Replace the person in one source shot of a footage remake. `identity`: an uploaded photo's name."""
+        if self.swap_unavailable() and (why := self.swap_unavailable(refresh=True)):  # the nodes may be installed by now
+            raise SwapUnavailable(why)
+        if tier not in swap.TIERS:
+            raise ValueError(f"tier is one of {', '.join(swap.TIERS)}")
+        with self._seq_lock:  # a remake being deleted or purged takes no new swap
+            self._remake_source(remake_id)
+            if not (self.settings.uploads_dir / identity).is_file():  # deleted with another swap a moment ago
+                raise ValueError("Seam no longer has this photo: upload it again")
+            made = json.loads((self.remake_folder(remake_id) / "remake.json").read_text(encoding="utf-8"))
+            chosen = next((s for s in made.get("shots", []) if s["shot"] == shot), None)
+            if chosen is None:
+                raise ValueError(f"shot is 1-{len(made.get('shots', []))}")
+            if not chosen["swappable"]:
+                raise ValueError(f"shot {shot} can't be swapped: {chosen['why']}")
+            if point is not None:
+                swap.prepared_point(*point, made["source"]["width"], made["source"]["height"], tier)  # refuses one it can't see
+            item = self.store.create_swap(remake_id=remake_id, shot=shot, identity=identity, prompt=prompt.strip(),
+                                          point=point, recover=recover, tier=tier,
+                                          seed=random.randint(1, 2**31 - 1) if seed is None else seed)
+        self._queue.put(SWAP + item.id)
+        return item
+
+    def _swap(self, swap_id: str) -> SwapRecord:
+        item = self.store.get_swap(swap_id)
+        if item is None:
+            raise KeyError(swap_id)
+        return item
+
+    def _run_swap(self, swap_id: str) -> None:
+        with self._seq_lock:
+            item = self.store.get_swap(swap_id)
+            if item is None or item.status not in ("queued", "running"):
+                return
+            self._writing.add(swap_id)
+        work = self.settings.data_dir / "swap_work" / swap_id  # it holds the photo: `start` clears what a stop leaves
+        try:
+            work.mkdir(parents=True, exist_ok=True)
+            self._execute_swap(item, work)
+        except Exception as e:  # noqa: BLE001 — surfaced to the user via the record; the other shots' swaps go on
+            with self._submit_lock:
+                if self._swap(swap_id).status != "cancelled":
+                    self.store.update_swap(swap_id, status="failed", error=f"{type(e).__name__}: {e}"[:800])
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+            self._handles.pop(swap_id, None)
+            with self._seq_lock:
+                self._writing.discard(swap_id)
+
+    def _execute_swap(self, item: SwapRecord, work: Path) -> None:
+        client = self.client_for(backends.LOCAL)
+        made = json.loads((self.remake_folder(item.remake_id) / "remake.json").read_text(encoding="utf-8"))
+        chosen = made["shots"][item.shot - 1]
+        prefix = f"seam_swap_{item.id}"
+        ready = swaprun.prepare(self._remake_source(item.remake_id), chosen["start_frame"], chosen["end_frame"], prefix, work)
+        if item.comfy_job_id:
+            handle = client.jobs.get(item.comfy_job_id)
+        else:
+            face = work / f"{prefix}_identity.png"
+            shutil.copyfile(self.settings.uploads_dir / item.identity, face)
+            graph = swap.fill(swap.load_graph(), swaprun.options(
+                ready.sent.name, face.name, ready, prefix, tier=item.tier, seed=item.seed, prompt=item.prompt,
+                point=(item.point[0], item.point[1]) if item.point else None, recover=item.recover))
+            if self._swap(item.id).status == "cancelled":
+                return  # before the photo leaves Seam's folder
+            wf = client.workflows.from_json(graph)
+            wf.set_input("30", "file", client.assets.from_file(ready.sent))
+            wf.set_input("9", "image", client.assets.from_file(face))
+            with self._submit_lock:
+                if self._swap(item.id).status == "cancelled":
+                    return
+                self.store.update_swap(item.id, submitting_at=time.time())
+                handle = client.submit(wf)
+                self.store.update_swap(item.id, status="running", comfy_job_id=handle.id)
+        with self._submit_lock:
+            self._handles[item.id] = handle
+            if self._swap(item.id).status == "cancelled":
+                handle.cancel()
+                return
+        try:
+            for ev in handle.events():
+                if isinstance(ev, Progress) and ev.value is not None:
+                    self.store.update_swap(item.id, progress=round(float(ev.value), 3))
+                elif isinstance(ev, StatusChange) and ev.status == "cancelled":
+                    break
+        except Exception:  # noqa: BLE001 — a lost event stream only loses the bar
+            pass
+        handle = handle.wait(timeout=max(self.settings.job_timeout_s, SWAP_TIMEOUT_S))
+        if self._swap(item.id).status == "cancelled":
+            return
+        if handle.status != "succeeded":
+            raise RuntimeError(f"comfy job {handle.id} {handle.status}: {handle.error}")
+        videos = handle.get_outputs("809")
+        if not videos:
+            raise RuntimeError("the graph returned no video")
+        generated = work / "generated.mp4"
+        videos[0].to_file(generated)
+        masks = []
+        for i, image in enumerate(handle.get_outputs(swap.MASK_SAVE)):
+            masks.append(work / f"mask{i:05d}.png")
+            image.to_file(masks[-1])
+        folder = self.settings.outputs_dir / "swaps"
+        folder.mkdir(parents=True, exist_ok=True)
+        done = work / "swap.mp4"
+        notes = swaprun.finish(ready, generated, masks, item.tier, done, work)
+        with self._submit_lock:
+            if self._swap(item.id).status == "cancelled":
+                return
+            shutil.move(done, folder / f"{item.id}.mp4")
+            self.store.update_swap(item.id, status="succeeded", video=f"{item.id}.mp4", notes=notes, error=None, progress=1.0)
+
+    def cancel_swap(self, swap_id: str) -> SwapRecord:
+        with self._submit_lock:
+            item = self._swap(swap_id)
+            if item.status not in ("queued", "running"):
+                return item
+            handle, error = self._handles.get(swap_id), None
+            try:
+                if handle is None and item.comfy_job_id:
+                    handle = self.client_for(backends.LOCAL).jobs.get(item.comfy_job_id)
+                if handle is not None:
+                    handle.cancel()
+            except Exception as e:  # noqa: BLE001 — the user asked to stop: say what we could not do
+                error = f"could not stop it on ComfyUI ({type(e).__name__}); it may still be running there"
+            return self.store.update_swap(swap_id, status="cancelled", **({"error": error} if error else {}))
+
+    def remove_swap(self, swap_id: str) -> None:
+        """Forget a finished swap, its clip and its photo. ComfyUI keeps its own copies in its input and output folders."""
+        with self._seq_lock:
+            item = self._swap(swap_id)
+            if item.status in ("queued", "running") or swap_id in self._writing:
+                raise ValueError("this swap is still running or stopping; cancel it, then delete it")
+            self._forget_swap(item)
+
+    def _forget_swap(self, item: SwapRecord) -> None:
+        """With `_seq_lock` held. The record goes last: a file that is open (Windows) can be deleted on a second try."""
+        if item.video:
+            (self.settings.outputs_dir / "swaps" / item.video).unlink(missing_ok=True)
+        self._forget_upload(item.identity, item.id)
+        self.store.remove_swap(item.id)
+
+    def _forget_upload(self, name: str, but: str = "") -> None:
+        """With `_seq_lock` held: delete an upload unless something other than the record or remake `but` uses it.
+        Uploads are shared by content."""
+        drafts = (d for d in (self.settings.data_dir / "remakes").glob("r*/remake.json") if d.parent.name != but)
+        if not self.store.mentions(name, but) and not any(name in d.read_text(encoding="utf-8") for d in drafts):
+            (self.settings.uploads_dir / name).unlink(missing_ok=True)
+
+    def forget_upload(self, name: str) -> None:
+        """Delete an upload nothing uses, such as the photo of a swap that was refused."""
+        with self._seq_lock:
+            self._forget_upload(name)
+
+    def remove_remake(self, remake_id: str) -> None:
+        """Delete a remake: the kept video, its swaps, its draft and the clips and stills cut for it, except those a
+        sequence or a take uses."""
+        folder = self.remake_folder(remake_id)
+        with self._seq_lock:  # to the end: `create_swap` waits, then finds no remake
+            swaps = self.store.list_swaps(remake_id)
+            if any(s.status in ("queued", "running") or s.id in self._writing for s in swaps):
+                raise ValueError("a swap of this video is still running; cancel it first")
+            for s in swaps:
+                self._forget_swap(s)
+            made = json.loads((folder / "remake.json").read_text(encoding="utf-8"))
+            for name in {s[k] for s in made["draft"]["shots"] for k in ("clip", "first", "last", "image") if s.get(k)}:
+                self._forget_upload(name, remake_id)
+            for source in folder.glob("source.*"):  # before the draft: one that is open leaves a remake to delete again
+                source.unlink()
+            shutil.rmtree(folder)
+
+    def purge_remakes(self) -> None:
+        """Videos kept for swapping go after TRASH_DAYS when nothing was swapped in them; their drafts stay."""
+        with self._seq_lock:
+            used = {s.remake_id for s in self.store.list_swaps() if s.comfy_job_id or s.status in ("queued", "running")}
+            for source in (self.settings.data_dir / "remakes").glob("r*/source.*"):
+                try:
+                    if source.parent.name not in used and source.stat().st_mtime < time.time() - TRASH_DAYS * 86400:
+                        source.unlink()
+                except OSError:  # locked, on Windows: the next purge takes it
+                    pass
+
     def purge_shots(self, everything: bool = False) -> int:
         """Images the trash has held for TRASH_DAYS, or all of them. Shots used in a take are copies, so they stay."""
         cutoff = time.time() - TRASH_DAYS * 86400
@@ -1264,6 +1487,9 @@ class Engine:
                 continue
             if job_id.startswith(ORBIT):
                 self._run_orbit(job_id[len(ORBIT):])
+                continue
+            if job_id.startswith(SWAP):
+                self._run_swap(job_id[len(SWAP):])
                 continue
             with self._seq_lock:  # one step, so a purge never removes a take the worker is about to start
                 job = self.store.get(job_id)

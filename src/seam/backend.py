@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+import httpx
 from comfy_sdk import Comfy
 
 from .config import Settings
@@ -48,6 +49,10 @@ def _write(settings: Settings, data: dict[str, Any]) -> None:
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(data, f)
     os.replace(tmp, path)
+
+
+def is_loopback(url: str) -> bool:
+    return (urlsplit(url).hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
 
 
 def is_cloud_url(url: str) -> bool:
@@ -116,9 +121,12 @@ def make_client(settings: Settings, backend: str) -> Comfy:
         if key is None:
             raise ValueError("Comfy Cloud needs an API key: add one in Seam, or run `seam backend --set-key`")
         return _build(CLOUD_URL, key, timeout=120.0)
-    host = (urlsplit(settings.comfy_base_url).hostname or "").lower()
-    hide_key = host in ("127.0.0.1", "localhost", "::1")
-    return _build(settings.comfy_base_url, None, timeout=30.0, hide_key=hide_key)
+    here = is_loopback(settings.comfy_base_url)
+    client = _build(settings.comfy_base_url, None, timeout=30.0, hide_key=here)
+    if here:  # what goes to this computer stays on it: no HTTP_PROXY in between, no redirect to another host
+        client._low._client.close()
+        client._low._client = httpx.Client(timeout=30.0, trust_env=False, follow_redirects=False)
+    return client
 
 
 def _build(url: str, key: str | None, timeout: float, hide_key: bool = False) -> Comfy:

@@ -24,13 +24,13 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import media, receipt, remake, shotgen
+from . import media, receipt, remake, shotgen, swap, swaprun
 from . import backend as backends
 from . import models as model_status
 from .config import PACKAGE_DIR, get_settings
 from .downloads import SETS, Downloads, set_for
 from . import agent, catalog
-from .engine import ORBIT_FRAMES, TRASH_DAYS, BackendChanged, Engine, SequenceBusy, ShotsUnavailable, TakeInUse, TransitionRequest, store_clip, store_upload
+from .engine import ORBIT_FRAMES, TRASH_DAYS, BackendChanged, Engine, SequenceBusy, ShotsUnavailable, SwapUnavailable, TakeInUse, TransitionRequest, store_clip, store_upload
 from .jobs import JobStore
 from .workflows import load_image_models, load_spec
 
@@ -823,7 +823,25 @@ def _remake(rid: str, src: Path, folder: Path, footage: bool, most: int) -> dict
         files.append(str(kept))
     return {"id": rid, "source": found["source"], "found": len(found["shots"]), "footage": footage, "beats": beats,
             "draft": {"shots": shots, "segments": made["segments"], "story": made["story"]}, "files": files,
-            "notes": made["notes"], "handoffs": made["handoffs"]}
+            "notes": made["notes"], "handoffs": made["handoffs"], **_swap_offer(found, src, folder, beats, footage, made["notes"])}
+
+
+def _swap_offer(found: dict[str, Any], src: Path, folder: Path, beats: list[dict[str, Any]], footage: bool,
+                notes: list[str]) -> dict[str, Any]:
+    """`shots`: the source shots of a footage draft, each with whether its person can be swapped. The video is kept
+    (as `source.<ext>`) only when one can."""
+    if not footage:
+        return {}
+    shots, off = swaprun.offer(found, beats)
+    if off:
+        notes.append(off)
+    else:
+        for s, b in zip(shots, beats):
+            s["url"] = b["url"]  # the shot's first frame, the one a click picks the person on
+    if any(s["swappable"] for s in shots):
+        used = Path(found.get("video", src))  # frames count on the copy that was read
+        shutil.copyfile(used, folder / f"source{used.suffix or '.mp4'}")
+    return {"shots": shots}
 
 
 @app.post("/api/remakes", status_code=201)
@@ -832,13 +850,15 @@ async def create_remake(file: UploadFile = File(...), footage: bool = False, max
     cuts. `draft` is the body of POST /api/sequences, and each beat's `shot` is that shot as an upload (what
     POST /api/uploads answers, plus `hold` for a still); nothing renders here and nothing is queued. Re-create
     (default): each shot is a still, the frame that best shows that part of the video; `footage`: that part itself.
-    The video is not kept."""
+    The video is not kept, except with `footage` when `shots` holds one whose person can be swapped (POST
+    /api/swaps): then until DELETE /api/remakes/{id}, or 7 days without a swap."""
     if (file.content_type or "") not in VIDEO_TYPES:
         raise HTTPException(400, "a reference is a video: mp4, mov or webm")
+    _engine().purge_remakes()
     rid = "r" + uuid.uuid4().hex[:11]
     folder = settings.data_dir / "remakes" / rid
     folder.mkdir(parents=True)
-    src = folder / "source"
+    src = folder / "upload"  # `source.<ext>` is the one kept for swapping
     try:
         size = 0
         with src.open("wb") as fh:
@@ -869,6 +889,86 @@ def get_remake(remake_id: str) -> dict[str, Any]:
     if not REMAKE_ID.match(remake_id) or not saved.is_file():
         raise HTTPException(404, "no such remake")
     return json.loads(saved.read_text(encoding="utf-8"))
+
+
+@app.delete("/api/remakes/{remake_id}", status_code=204)
+def delete_remake(remake_id: str) -> None:
+    """The kept video, the draft with its clips and stills (those no sequence uses) and its swaps. ComfyUI keeps its own copies in its input and output folders."""
+    _swap_call(lambda: _engine().remove_remake(remake_id))
+
+
+class SwapIn(BaseModel):
+    remake_id: str
+    shot: int = Field(ge=1)  # from the remake's `shots`
+    identity: str  # an uploaded photo's id
+    consent: bool = False
+    prompt: str = Field(default="", max_length=2000)
+    point: tuple[float, float] | None = None  # the person to replace, in the source's pixels
+    recover: bool = False
+    tier: str = swap.DEFAULT_TIER
+    seed: int | None = Field(default=None, ge=0, le=2**53)
+
+
+def _swap_out(item: Any) -> dict[str, Any]:
+    d = item if isinstance(item, dict) else item.public()
+    d.pop("comfy_job_id", None)
+    d.pop("submitting_at", None)
+    d["url"] = f"/outputs/swaps/{d['video']}" if d["video"] else None
+    d["file"] = str(settings.outputs_dir / "swaps" / d["video"]) if d["video"] else None
+    return d
+
+
+def _swap_call(action: Any) -> Any:
+    try:
+        return action()
+    except KeyError as e:
+        raise HTTPException(404, "no such swap or remake") from e
+    except SwapUnavailable as e:
+        raise HTTPException(409, str(e)) from e
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
+    except PermissionError as e:  # Windows does not delete a file that is being played
+        raise HTTPException(409, "one of its files is in use: close it, then delete it again") from e
+
+
+@app.delete("/api/uploads/{upload_id}", status_code=204)
+def delete_upload(upload_id: str) -> None:
+    """An uploaded photo nothing uses, such as that of a swap that was refused; one in use stays."""
+    _upload_path(upload_id)
+    _swap_call(lambda: _engine().forget_upload(upload_id))
+
+
+@app.post("/api/swaps", status_code=201)
+def create_swap(body: SwapIn) -> dict[str, Any]:
+    """The same shot with another person: the video's own performance, camera, timing and sound. One render per shot,
+    minutes each, only on the user's own ComfyUI. `consent`: the person in the photo agreed to this."""
+    if not body.consent:
+        raise HTTPException(422, "confirm that you have the consent of the person in the photo (consent: true)")
+    _upload_path(body.identity)
+    return _swap_out(_swap_call(lambda: _engine().create_swap(
+        body.remake_id, body.shot, body.identity, body.prompt, list(body.point) if body.point else None, body.recover,
+        body.tier, body.seed)))
+
+
+@app.get("/api/swaps")
+def list_swaps(remake_id: str | None = None) -> dict[str, Any]:
+    e = _engine()
+    return {"swaps": [_swap_out(s) for s in e.store.list_swaps(remake_id)], "unavailable": e.swap_unavailable()}
+
+
+@app.get("/api/swaps/{swap_id}")
+def get_swap(swap_id: str) -> dict[str, Any]:
+    return _swap_out(_swap_call(lambda: _engine()._swap(swap_id)))
+
+
+@app.post("/api/swaps/{swap_id}/cancel")
+def cancel_swap(swap_id: str) -> dict[str, Any]:
+    return _swap_out(_swap_call(lambda: _engine().cancel_swap(swap_id)))
+
+
+@app.delete("/api/swaps/{swap_id}", status_code=204)
+def delete_swap(swap_id: str) -> None:
+    _swap_call(lambda: _engine().remove_swap(swap_id))
 
 
 @app.get("/api/sequences/{seq_id}")
@@ -997,6 +1097,7 @@ def restore_sequence(seq_id: str) -> dict[str, Any]:
 def list_trash() -> dict[str, Any]:
     e = _engine()
     e.purge_trash()
+    e.purge_remakes()
     return {"days": TRASH_DAYS, "jobs": [_job_out(j) for j in e.store.list(limit=200, trashed=True)],
             "sequences": [_seq_out(s, jobs=False) for s in e.store.list_sequences(limit=100, trashed=True)]}
 
@@ -1067,7 +1168,7 @@ async def events() -> StreamingResponse:
                         if shot is None:
                             continue
                         kind, item = "shot", shot.public()
-                    item = _seq_out(item, jobs=False) if kind == "sequence" else _shot_out(item) if kind == "shot" else _job_out(item)
+                    item = _seq_out(item, jobs=False) if kind == "sequence" else _shot_out(item) if kind == "shot" else _swap_out(item) if kind == "swap" else _job_out(item)
                     yield f"event: {kind}\ndata: {json.dumps(item)}\n\n"
                 except Exception:  # queue.Empty → keep-alive
                     yield ": ping\n\n"
