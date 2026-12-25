@@ -821,19 +821,28 @@ class Engine:
         return done
 
     def purge_trash(self, everything: bool = False) -> dict[str, int]:
-        """Remove what the trash has held for TRASH_DAYS (or all of it). Uploads stay: other takes share them.
+        """Remove what the trash has held for TRASH_DAYS (or all of it). Uploads stay: other takes share them. A swapped
+        clip and its stills are the exception: they go with their last use.
         What the worker is still writing, or a sequence in the trash still joins, waits for the next purge."""
         cutoff = time.time() - TRASH_DAYS * 86400
         due = lambda r: everything or r.deleted_at < cutoff  # noqa: E731
         removed, kept = 0, 0
         with self._seq_lock:
             gone: set[str] = set()
+            freed: set[str] = set()  # swapped clips and their stills, to delete once every record due is gone
+
+            def free(clip: str | None, *stills: str | None) -> None:
+                if self.ai_edited(clip):
+                    freed.update(Path(p).name for p in (clip, *stills) if p)
+
             for seq in self.store.list_sequences(limit=-1, trashed=True):
                 if not due(seq):
                     continue
                 if seq.id not in self._writing and self._remove_files(seq.id):
                     self.store.remove(seq.id)
                     gone.add(seq.id)
+                    for shot in seq.shots:
+                        free(shot.get("clip"), shot.get("first"), shot.get("last"))
                     removed += 1
                 else:
                     kept += 1
@@ -844,6 +853,8 @@ class Engine:
                     continue
                 if job.id not in held and job.id not in self._writing and self._remove_files(job.id):
                     self.store.remove(job.id)
+                    for side in ("a", "b"):
+                        free(job.params.get(f"clip_{side}"), job.params.get(f"image_{side}"))
                     removed += 1
                 else:
                     kept += 1
@@ -851,6 +862,8 @@ class Engine:
                 if job.extra.get("sequence_id") in gone:
                     self.store.update(job.id, extra={k: v for k, v in job.extra.items()
                                                      if k not in ("sequence_id", "segment")})
+            for name in freed:
+                self._forget_upload(name)
         return {"removed": removed, "kept": kept}
 
     # -- shots ----------------------------------------------------------------------------------
@@ -1327,7 +1340,10 @@ class Engine:
         Uploads are shared by content."""
         drafts = (d for d in (self.settings.data_dir / "remakes").glob("r*/remake.json") if d.parent.name != but)
         if not self.store.mentions(name, but) and not any(name in d.read_text(encoding="utf-8") for d in drafts):
-            (self.settings.uploads_dir / name).unlink(missing_ok=True)
+            path = self.settings.uploads_dir / name
+            path.unlink(missing_ok=True)
+            if path.suffix == ".mp4":
+                path.with_suffix(".swapped").unlink(missing_ok=True)
 
     def used_swap(self, swap_id: str, names: list[str]) -> None:
         """A swap's video was copied into the uploads: `names` are the clip, then its first and last frames."""

@@ -2129,7 +2129,8 @@ export default function App() {
       </header>
 
       {modelsOpen && <ModelsDialog onClose={() => setModelsOpen(false)} onReady={() => setModelsAt(Date.now())} />}
-      {remakeOpen && <RemakeDialog shotsInForm={shots.length} onOpen={openRemake} onClose={() => setRemakeOpen(false)} />}
+      {remakeOpen && <RemakeDialog shotsInForm={shots.length} held={[...shots, a, b].flatMap((u) => [u?.id, u?.first, u?.last, u?.clip].filter((id): id is string => !!id))}
+        onOpen={openRemake} onClose={() => setRemakeOpen(false)} />}
       {notice && !modelsOpen && <p className="app-toast" role="status">{notice}</p>}
       <div className="studio">
         <aside className="rail" aria-label="Make a transition">

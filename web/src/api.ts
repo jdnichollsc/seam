@@ -62,6 +62,8 @@ export type RemakeOut = {
   notes: string[]
   /** footage remakes only: the video's own shots (from 1), each with whether its person can be swapped */
   shots?: { shot: number; start: number; end: number; swappable: boolean; why: string | null; url?: string }[]
+  /** with `shots`: per swap quality, the part of the frame the model sees, [x, y, w, h] in the source's pixels */
+  seen?: Record<string, [number, number, number, number]>
 }
 
 /** The person of one shot of a remake, replaced; `point` is in the source video's pixels. */

@@ -851,6 +851,15 @@ def _swap_offer(found: dict[str, Any], src: Path, folder: Path, beats: list[dict
     return {"shots": shots}
 
 
+def _seen(made: dict[str, Any]) -> dict[str, Any]:
+    """`seen`: per swap quality, the part of the frame the model sees, `[x, y, w, h]` in the pixels a click uses.
+    Worked out on each answer, so drafts saved before have it too."""
+    if "shots" not in made:
+        return {}
+    width, height = made["source"]["width"], made["source"]["height"]
+    return {"seen": {t: list(swap.seen_area(width, height, *swap.canvas(t, width, height))) for t in swap.TIERS}}
+
+
 @app.post("/api/remakes", status_code=201)
 async def create_remake(file: UploadFile = File(...), footage: bool = False, max_beats: int = remake.MAX_BEATS) -> dict[str, Any]:
     """A reference video (up to 3 minutes, 200 MB) as a sequence draft: its cuts become the shots, joined by
@@ -887,7 +896,7 @@ async def create_remake(file: UploadFile = File(...), footage: bool = False, max
     except Exception as e:  # noqa: BLE001
         shutil.rmtree(folder, ignore_errors=True)
         raise HTTPException(400, f"not a readable video: {e}"[:300]) from e
-    return out
+    return {**out, **_seen(out)}
 
 
 @app.get("/api/remakes/{remake_id}")
@@ -895,7 +904,8 @@ def get_remake(remake_id: str) -> dict[str, Any]:
     saved = settings.data_dir / "remakes" / remake_id / "remake.json"
     if not REMAKE_ID.match(remake_id) or not saved.is_file():
         raise HTTPException(404, "no such remake")
-    return json.loads(saved.read_text(encoding="utf-8"))
+    made = json.loads(saved.read_text(encoding="utf-8"))
+    return {**made, **_seen(made)}
 
 
 @app.delete("/api/remakes/{remake_id}", status_code=204)

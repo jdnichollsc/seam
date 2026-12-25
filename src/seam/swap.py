@@ -83,6 +83,8 @@ def prepared_point(x: float, y: float, width: int, height: int, tier: str) -> tu
     cw, ch = canvas(tier, width, height)
     ax, ay, aw, ah = seen_area(width, height, cw, ch)
     px, py = round((x - ax) / aw * cw), round((y - ay) / ah * ch)
+    # the last pixels seen can round one past a smaller canvas: they are seen all the same
+    px, py = min(px, cw - 1) if x < ax + aw else px, min(py, ch - 1) if y < ay + ah else py
     if not (0 <= px < cw and 0 <= py < ch):
         raise ValueError("that point is outside the part of the frame the model sees")
     return px, py
