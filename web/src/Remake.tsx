@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, type RemakeOut, type Upload } from './api'
 import { Icon } from './Icon'
+import { OpenShots, SwapSteps } from './Swap'
 
 const VIDEO = ['video/mp4', 'video/quicktime', 'video/webm']
 const MAX_BYTES = 200 * 1024 * 1024
@@ -20,9 +21,21 @@ export function RemakeDialog({ shotsInForm, onOpen, onClose }: { shotsInForm: nu
   const [error, setError] = useState<string | null>(null)
   const [draft, setDraft] = useState<RemakeOut | null>(null)
   const [keep, setKeep] = useState<boolean[]>([])
-  const [replacing, setReplacing] = useState(false)
+  // the person swap: `swap` once entered (it stays mounted, so Back loses nothing), `swapping` while it shows
+  const [swap, setSwap] = useState<'who' | 'results' | null>(null)
+  const [swapping, setSwapping] = useState(false)
+  const [last, setLast] = useState<RemakeOut | null>(null)  // the newest video with swaps, to go back to
+  const [deleting, setDeleting] = useState(false)
   useEffect(() => {
+    shown.current = true
     dialog.current?.showModal()
+    api.swaps().then(async ({ swaps }) => {
+      const newest = swaps.at(-1)
+      if (newest) {
+        const out = await api.getRemake(newest.remake_id)
+        if (shown.current) setLast(out)
+      }
+    }).catch(() => {})  // only an offer
     return () => {
       shown.current = false  // Cancel only closes: the server still finishes, and its answer is dropped
     }
@@ -42,25 +55,51 @@ export function RemakeDialog({ shotsInForm, onOpen, onClose }: { shotsInForm: nu
     try {
       const out = await api.remake(file, footage)
       if (!shown.current) return
-      setDraft(out)
-      setKeep(out.beats.map(() => true))
+      show(out)
     } catch (e) {
       if (shown.current) setError((e as Error).message)
     } finally {
       if (shown.current) setReading(false)
     }
   }
-  const kept = draft ? draft.beats.filter((_, i) => keep[i]).map((b) => b.shot) : []
-  const open = () => {
-    if (shotsInForm > 0 && !replacing) return setReplacing(true)
-    onOpen(kept)
+  const show = (out: RemakeOut) => {
+    setDraft(out)
+    setKeep(out.beats.map(() => true))
   }
+  const forget = () => {
+    setDraft(null)
+    setSwap(null)
+    setSwapping(false)
+    setDeleting(false)
+    setError(null)
+  }
+  const resume = (out: RemakeOut) => {
+    setFile(null)
+    setFootage(true)
+    show(out)
+    setSwap('results')
+    setSwapping(true)
+  }
+  const remove = async (id: string) => {
+    setError(null)
+    try {
+      await api.deleteRemake(id)
+      setLast(null)
+      setFile(null)
+      forget()
+    } catch (e) {
+      setError((e as Error).message)
+      setDeleting(false)
+    }
+  }
+  const kept = draft ? draft.beats.filter((_, i) => keep[i]).map((b) => b.shot) : []
+  const swappable = !!draft?.footage && !!draft.shots?.some((s) => s.swappable)
 
   return (
     <dialog ref={dialog} className="glb models-dialog remake-dialog" onClose={onClose} aria-label="Start from a video">
       <header className="glb-head">
         <span className="chip sock-image">Start from a video</span>
-        <span className="glb-file">{draft ? `${draft.beats.length} shots from ${file?.name}` : file?.name ?? 'Its cuts become your shots'}</span>
+        <span className="glb-file">{draft ? `${draft.beats.length} shots from ${file?.name ?? 'your last video'}` : file?.name ?? 'Its cuts become your shots'}</span>
         <button className="btn-icon btn-xs" onClick={onClose} aria-label="Close"><Icon name="close" /></button>
       </header>
       <div className="models-body">
@@ -103,8 +142,14 @@ export function RemakeDialog({ shotsInForm, onOpen, onClose }: { shotsInForm: nu
             ) : (
               <button className="btn" disabled={!file} onClick={read}>Find its shots</button>
             )}
+            {last && !reading && (
+              <div className="remake-actions">
+                <button className="btn btn-quiet" onClick={() => resume(last)}>Back to your last swaps</button>
+                <span className="get-note">A video with {last.beats.length} shots.</span>
+              </div>
+            )}
           </>
-        ) : (
+        ) : !swapping ? (
           <>
             <p className="get-note">
               {draft.found - 1} cut{draft.found === 2 ? '' : 's'} found in {draft.source.duration.toFixed(1)} s, so {draft.found} shots.
@@ -117,10 +162,7 @@ export function RemakeDialog({ shotsInForm, onOpen, onClose }: { shotsInForm: nu
                   <label className={keep[i] ? '' : 'is-off'}>
                     <img src={b.url} alt="" />
                     <span>
-                      <input type="checkbox" checked={keep[i]} onChange={(e) => {
-                        setReplacing(false)
-                        setKeep(keep.map((k, j) => (j === i ? e.target.checked : k)))
-                      }} />
+                      <input type="checkbox" checked={keep[i]} onChange={(e) => setKeep(keep.map((k, j) => (j === i ? e.target.checked : k)))} />
                       Shot {i + 1}
                     </span>
                     <small>{clock(b.start)}-{clock(b.end)} · {(b.end - b.start).toFixed(1)} s{b.shot.clip ? ' · clip' : ''}</small>
@@ -129,25 +171,31 @@ export function RemakeDialog({ shotsInForm, onOpen, onClose }: { shotsInForm: nu
               ))}
             </ul>
             <p className="get-note">Every hand-off is a cut. Turn the ones you want into effects in the form; nothing renders yet.</p>
-            {replacing ? (
-              <div className="remake-replace" role="alert">
-                <span>This replaces the {shotsInForm} shot{shotsInForm === 1 ? '' : 's'} in the form.</span>
-                <button className="btn" onClick={open}>Replace</button>
-                <button className="btn btn-quiet" onClick={() => setReplacing(false)}>Keep mine</button>
-              </div>
-            ) : (
-              <div className="remake-actions">
-                <button className="btn" disabled={kept.length < 2} onClick={open}>Open as sequence</button>
-                {kept.length < 2 && <span className="get-note">A sequence needs at least 2 shots.</span>}
+            <OpenShots key={keep.join()} inForm={shotsInForm} count={kept.length} build={() => Promise.resolve(kept)} onOpen={onOpen}>
+              {swappable && (
                 <button className="btn btn-quiet" onClick={() => {
-                  setDraft(null)
-                  setReplacing(false)
-                }}>Back</button>
-              </div>
-            )}
+                  setSwap(swap ?? 'who')
+                  setSwapping(true)
+                }}>Swap the person</button>
+              )}
+              <button className="btn btn-quiet" onClick={forget}>Back</button>
+            </OpenShots>
           </>
+        ) : null}
+        {draft && swap && (
+          <SwapSteps key={draft.id} hidden={!swapping} remake={draft} keep={keep} start={swap} shotsInForm={shotsInForm} onOpen={onOpen}
+            onBack={() => setSwapping(false)} />
         )}
-        {error && <p className="error">{error}</p>}
+        {draft && swappable && (deleting ? (
+          <div className="remake-replace" role="alert">
+            <span>Delete the video, its draft and every swap? Sequences already made keep their clips; shots in the form that are not in a sequence yet are lost.</span>
+            <button className="btn" onClick={() => remove(draft.id)}>Delete</button>
+            <button className="btn btn-quiet" autoFocus onClick={() => setDeleting(false)}>Keep them</button>
+          </div>
+        ) : (
+          <button className="btn btn-quiet swap-delete" onClick={() => setDeleting(true)}><Icon name="trash" /> Delete this video and its swaps</button>
+        ))}
+        {error && <p className="error" role="alert">{error}</p>}
       </div>
     </dialog>
   )

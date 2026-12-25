@@ -1318,7 +1318,8 @@ class Engine:
         """With `_seq_lock` held. The record goes last: a file that is open (Windows) can be deleted on a second try."""
         if item.video:
             (self.settings.outputs_dir / "swaps" / item.video).unlink(missing_ok=True)
-        self._forget_upload(item.identity, item.id)
+        for name in (item.identity, *item.used):
+            self._forget_upload(name, item.id)
         self.store.remove_swap(item.id)
 
     def _forget_upload(self, name: str, but: str = "") -> None:
@@ -1327,6 +1328,26 @@ class Engine:
         drafts = (d for d in (self.settings.data_dir / "remakes").glob("r*/remake.json") if d.parent.name != but)
         if not self.store.mentions(name, but) and not any(name in d.read_text(encoding="utf-8") for d in drafts):
             (self.settings.uploads_dir / name).unlink(missing_ok=True)
+
+    def used_swap(self, swap_id: str, names: list[str]) -> None:
+        """A swap's video was copied into the uploads: `names` are the clip, then its first and last frames."""
+        with self._seq_lock:
+            item = self.store.get_swap(swap_id)
+            if item is None:  # deleted while it was being copied
+                for name in names:
+                    self._forget_upload(name)
+                raise KeyError(swap_id)
+            self.mark_ai_edited(names[0])
+            self.store.update_swap(swap_id, used=sorted({*item.used, *names}))
+
+    def mark_ai_edited(self, clip: str) -> None:
+        """A file beside the clip, so a sequence that uses it still says so after the swap and remake are deleted."""
+        (self.settings.uploads_dir / clip).with_suffix(".swapped").touch()
+
+    @staticmethod
+    def ai_edited(clip: str | None) -> bool:
+        """`clip`: a clip's path, as records hold it."""
+        return bool(clip) and Path(clip).with_suffix(".swapped").is_file()
 
     def forget_upload(self, name: str) -> None:
         """Delete an upload nothing uses, such as the photo of a swap that was refused."""
@@ -1413,7 +1434,9 @@ class Engine:
                 rec = (receipt.build_receipt(job, self.spec(self.model_for(TransitionRequest(**job.params))),
                                              self.settings.outputs_dir) if job and job.status == "succeeded" else None)
                 parts.append({"segment": i + 1, "job_id": seq.segments[i], "receipt": rec})
-        return {"seam_sequence": 1, "id": seq.id, "output": seq.output, "canvas": [seq.width, seq.height],
+        swapped = [str(i + 1) for i, shot in enumerate(seq.shots) if self.ai_edited(shot.get("clip"))]
+        note = {"ai_edited": f"AI-edited: person replaced in shots {', '.join(swapped)}"} if swapped else {}
+        return {**note, "seam_sequence": 1, "id": seq.id, "output": seq.output, "canvas": [seq.width, seq.height],
                 "join": "hard cuts, every frame kept; parts scaled to cover the canvas and centre-cropped; "
                         "an image next to a cut shows for its seconds",
                 "parts": parts}

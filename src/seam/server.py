@@ -557,7 +557,10 @@ async def use_job(job_id: str, full: bool = True) -> dict[str, Any]:
     if not src.is_file():
         raise HTTPException(404, "that take's video is no longer on disk")
     with tempfile.TemporaryDirectory() as tmp:
-        return await _clip_out(src, "mid", Path(tmp))
+        out = await _clip_out(src, "mid", Path(tmp))
+    if full and job.extra.get("merged") and any(_engine().ai_edited(job.params.get(k)) for k in ("clip_a", "clip_b")):
+        _engine().mark_ai_edited(out["clip"])
+    return out
 
 
 @app.get("/api/jobs/{job_id}")
@@ -980,6 +983,22 @@ def get_swap(swap_id: str) -> dict[str, Any]:
 @app.post("/api/swaps/{swap_id}/cancel")
 def cancel_swap(swap_id: str) -> dict[str, Any]:
     return _swap_out(_swap_call(lambda: _engine().cancel_swap(swap_id)))
+
+
+@app.post("/api/swaps/{swap_id}/use")
+async def use_swap(swap_id: str) -> dict[str, Any]:
+    """A finished swap's video as an ordinary clip upload (a copy), so it can be a shot of a sequence: what
+    POST /api/uploads?role=mid answers. Deleting the swap or its remake never breaks a sequence that uses it."""
+    item = _swap_call(lambda: _engine()._swap(swap_id))
+    if item.status != "succeeded" or not item.video:
+        raise HTTPException(409, "that swap has not finished")
+    src = settings.outputs_dir / "swaps" / item.video
+    if not src.is_file():
+        raise HTTPException(404, "that swap's video is no longer on disk")
+    with tempfile.TemporaryDirectory() as tmp:
+        out = await _clip_out(src, "mid", Path(tmp))
+    _swap_call(lambda: _engine().used_swap(swap_id, [out["clip"], out["first"], out["last"]]))
+    return out
 
 
 @app.delete("/api/swaps/{swap_id}", status_code=204)

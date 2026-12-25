@@ -253,6 +253,39 @@ def test_the_photo_goes_with_its_last_use(seam, reel: Path, tmp_path: Path):
     assert not left.exists()  # what a server stopped mid-swap leaves behind
 
 
+def test_a_swapped_clip_is_an_upload_that_a_sequence_keeps_and_its_receipt_names(seam, reel: Path, tmp_path: Path):
+    c, e, _ = seam
+    made, photo = _remake(c, reel), _photo(c, tmp_path)
+    item = e.create_swap(made["id"], 2, photo)
+    assert c.post(f"/api/swaps/{item.id}/use").status_code == 409  # not finished
+    assert c.post("/api/swaps/w00000000000/use").status_code == 404
+    _run(e)
+    up = c.post(f"/api/swaps/{item.id}/use").json()
+    assert set(up) == set(made["beats"][1]["shot"])  # what an uploaded clip answers
+    uploads = e.settings.uploads_dir
+    assert up["clip"] != made["beats"][1]["shot"]["clip"]
+    first = made["beats"][0]["shot"]
+    seq = e.store.create_sequence(
+        [{"first": str(uploads / s["first"]), "last": str(uploads / s["last"]), "clip": str(uploads / s["clip"])}
+         for s in (first, up)], [None], 320, 192)
+    assert c.delete(f"/api/remakes/{made['id']}").status_code == 204
+    assert all((uploads / up[k]).is_file() for k in ("clip", "first", "last"))
+    assert e.sequence_receipt(seq.id)["ai_edited"] == "AI-edited: person replaced in shots 2"
+    plain = e.store.create_sequence(seq.shots[:1] * 2, [None], 320, 192)
+    assert "ai_edited" not in e.sequence_receipt(plain.id)
+
+
+def test_a_copy_no_sequence_uses_goes_with_the_remake(seam, reel: Path, tmp_path: Path):
+    c, e, _ = seam
+    made = _remake(c, reel)
+    item = e.create_swap(made["id"], 2, _photo(c, tmp_path))
+    _run(e)
+    up = c.post(f"/api/swaps/{item.id}/use").json()
+    assert c.delete(f"/api/uploads/{up['id']}").status_code == 204 and (e.settings.uploads_dir / up["id"]).is_file()
+    assert c.delete(f"/api/remakes/{made['id']}").status_code == 204
+    assert not any((e.settings.uploads_dir / up[k]).exists() for k in ("clip", "first", "last"))
+
+
 def test_deleting_a_remake_takes_its_footage_but_not_what_a_sequence_uses(seam, reel: Path):
     c, e, _ = seam
     made = _remake(c, reel)
