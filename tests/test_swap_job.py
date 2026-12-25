@@ -8,6 +8,7 @@ import os
 import subprocess
 import threading
 import time
+import types
 from dataclasses import replace
 from pathlib import Path
 
@@ -190,6 +191,18 @@ def test_a_node_that_does_not_take_what_is_sent():
     assert "does not take device 'default'" in swaprun.missing_nodes(multi)
 
 
+def test_a_mask_socket_of_another_type():
+    have = _node_list()
+    assert swaprun.missing_nodes(have) is None
+    other = {**have, "H3CharacterSwapExpandMask": {**have["H3CharacterSwapExpandMask"], "output": ["IMAGE", "IMAGE"]}}
+    why = swaprun.missing_nodes(other)
+    assert "H3CharacterSwapExpandMask node gives IMAGE" in why and "version differs" in why and swap.PACK_COMMIT[:7] in why
+    old = {**have, "MaskToImage": {**have["MaskToImage"], "output": ["LATENT"]}}
+    assert "MaskToImage node gives LATENT" in swaprun.missing_nodes(old) and "Update ComfyUI" in swaprun.missing_nodes(old)
+    assert swaprun.missing_nodes({cls: {} for cls in have}) is None  # no socket data: not checked
+    assert swaprun.missing_nodes({**other, "MaskToImage": {}}) is None  # nor with one end unknown
+
+
 # -- the clip that is sent -----------------------------------------------------------------------
 def test_24_in_30_is_sent_as_its_distinct_frames(tmp_path: Path):
     video = tmp_path / "pulldown.mp4"
@@ -345,6 +358,20 @@ def test_nodes_installed_a_moment_ago_are_seen(seam, reel: Path, tmp_path: Path,
     assert e.create_swap(made["id"], 1, photo).status == "queued"
 
 
+@pytest.mark.parametrize(("offered", "asked", "status"), [("768", "480", 409), ("480", "480", 201), ("480", "768", 409)])
+def test_readiness_checks_the_quality_asked_for(seam, reel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                offered: str, asked: str, status: int):
+    c, e, _ = seam
+    made, photo = _remake(c, reel), _photo(c, tmp_path)
+    info = _node_list()
+    info["H3CharacterSwapPrepareVideo"]["input"]["required"]["resolution"] = [[offered], {}]
+    monkeypatch.setattr(model_status, "object_info", lambda _s, _b, refresh=False: info)
+    r = c.post("/api/swaps", json={"remake_id": made["id"], "shot": 1, "identity": photo, "consent": True, "tier": asked})
+    assert r.status_code == status, r.text
+    if status == 409:
+        assert f"does not take resolution '{asked}'" in r.json()["detail"] and e.store.list_swaps() == []
+
+
 def test_a_shot_after_the_sound_ends(seam, tmp_path: Path):
     video = tmp_path / "short_sound.mp4"
     _ffmpeg("-f", "lavfi", "-i", "testsrc2=s=320x192:r=24:d=4", "-f", "lavfi", "-i", "sine=duration=1", "-c:v", "libx264",
@@ -482,13 +509,14 @@ def test_the_cli_stops_at_the_licenses(seam, reel: Path, tmp_path: Path, monkeyp
     _photo(c, tmp_path)  # leaves face.png
     (e.settings.data_dir / "licenses.json").unlink()
     monkeypatch.setattr(httpx, "Client", lambda **_: c)
-    monkeypatch.setattr(cli.time, "sleep", lambda _: _run(e))
-    argv = ["swap", made["id"], str(tmp_path / "face.png"), "--shot", "1", "--consent", "-o", str(tmp_path / "out.mp4")]
+    # cli's own name only: on Linux, waiting for ffmpeg calls time.sleep too
+    monkeypatch.setattr(cli, "time", types.SimpleNamespace(sleep=lambda _: _run(e)))
+    argv = ["swap", made["id"], str(tmp_path / "face.png"), "--shot", "1", "--consent", "-o", str(tmp_path / "new" / "out.mp4")]
     with pytest.raises(SystemExit, match="--accept-licenses"):
         cli.main(argv)
     out = capsys.readouterr().out
     assert "SAM License: https://" in out and "excludes the US" in out and e.store.list_swaps() == []
-    assert cli.main([*argv, "--accept-licenses"]) == 0 and (tmp_path / "out.mp4").is_file()
+    assert cli.main([*argv, "--accept-licenses"]) == 0 and (tmp_path / "new" / "out.mp4").is_file()
     assert downloads.swap_licenses(e.settings.data_dir)["accepted"]
 
 
@@ -526,6 +554,10 @@ def _node_list(without: tuple[str, ...] = ()) -> dict:
         options = info[cls]["input"]["required"].setdefault(field, [[]])[0]
         if name not in without:
             options.append(name)
+    info["H3CharacterSwapExpandMask"]["output"] = ["MASK", "IMAGE"]  # the sockets of the mask export
+    info["MaskToImage"]["output"] = ["IMAGE"]
+    info["MaskToImage"]["input"]["required"]["mask"] = ["MASK"]
+    info["SaveImage"]["input"]["required"]["images"] = ["IMAGE"]
     return info
 
 

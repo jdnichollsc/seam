@@ -264,6 +264,7 @@ def _swap(args: argparse.Namespace) -> int:
         if not args.accept_licenses:
             raise SystemExit("read them, then add --accept-licenses (asked once)")
         call("POST", "/api/swaps/licenses", json={"accept": True})
+    args.out.parent.mkdir(parents=True, exist_ok=True)  # found now, not after minutes of rendering
     with args.identity.open("rb") as fh:
         photo = call("POST", "/api/uploads", files={"file": (args.identity.name, fh, "image/png")})
     try:
