@@ -838,6 +838,9 @@ def _swap_offer(found: dict[str, Any], src: Path, folder: Path, beats: list[dict
     else:
         for s, b in zip(shots, beats):
             s["url"] = b["url"]  # the shot's first frame, the one a click picks the person on
+    if not off and not any(s["swappable"] for s in shots):  # no button anywhere: say why
+        notes.append("no shot of this video can have its person swapped: "
+                     + "; ".join(dict.fromkeys(s["why"] for s in shots)))
     if any(s["swappable"] for s in shots):
         used = Path(found.get("video", src))  # frames count on the copy that was read
         shutil.copyfile(used, folder / f"source{used.suffix or '.mp4'}")
@@ -953,7 +956,9 @@ def create_swap(body: SwapIn) -> dict[str, Any]:
 @app.get("/api/swaps")
 def list_swaps(remake_id: str | None = None) -> dict[str, Any]:
     e = _engine()
-    return {"swaps": [_swap_out(s) for s in e.store.list_swaps(remake_id)], "unavailable": e.swap_unavailable()}
+    # as `create_swap` does: asked again before a refusal, so nodes installed since are seen
+    unavailable = e.swap_unavailable() and e.swap_unavailable(refresh=True)
+    return {"swaps": [_swap_out(s) for s in e.store.list_swaps(remake_id)], "unavailable": unavailable}
 
 
 @app.get("/api/swaps/{swap_id}")

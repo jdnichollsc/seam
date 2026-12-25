@@ -36,8 +36,10 @@ def _fetch(settings: Settings, backend: str) -> dict[str, Any] | None:
         url, headers = f"{backends.CLOUD_URL}/api/object_info", {"X-API-Key": key, "User-Agent": "seam/0.1"}
     else:
         url, headers = f"{_cache_key(settings, backend)[1]}/object_info", {}
+    local = backend != backends.CLOUD and backends.direct(url)
+    send = backends.direct_opener.open if local else urllib.request.urlopen
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as r:
+        with send(urllib.request.Request(url, headers=headers), timeout=60) as r:
             return json.load(r)
     except Exception:  # noqa: BLE001 — unreadable means "not checked", which the listing says
         return None

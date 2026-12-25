@@ -9,13 +9,14 @@ import subprocess
 import threading
 import time
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from seam import backend as backends, media, models as model_status, server, swap, swaprun
+from seam import backend as backends, cuts, doctor, media, models as model_status, remake, server, swap, swaprun
 from seam import swapframes as sf
 from seam.config import Settings
 from seam.engine import SWAP, Engine
@@ -253,6 +254,24 @@ def test_deleting_a_remake_takes_its_footage_but_not_what_a_sequence_uses(seam, 
     assert {p.name for p in e.settings.uploads_dir.iterdir()} == {used}
 
 
+def test_no_sequence_is_made_of_a_remake_deleted_meanwhile(seam, reel: Path, monkeypatch: pytest.MonkeyPatch):
+    c, e, _ = seam
+    made = _remake(c, reel)
+    up = e.settings.uploads_dir
+    shots = [{k: str(up / (s.get(k) or s["image"])) for k in ("first", "last")} | ({"clip": str(up / s["clip"])} if "clip" in s else {})
+             for s in made["draft"]["shots"]]
+    check = e._check_shots
+
+    def deleted_after(*args) -> None:
+        check(*args)
+        e.remove_remake(made["id"])
+
+    monkeypatch.setattr(e, "_check_shots", deleted_after)
+    with pytest.raises(ValueError, match="file not found"):
+        e.create_sequence(shots, made["draft"]["segments"])
+    assert e.store.list_sequences() == []
+
+
 def test_a_file_in_use_can_be_deleted_on_a_second_try(seam, reel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     c, e, _ = seam
     made, photo = _remake(c, reel), _photo(c, tmp_path)
@@ -291,13 +310,88 @@ def test_a_variable_rate_video_is_not_offered(seam):
     assert "variable frame rate" in off and not any(s["swappable"] for s in out)
 
 
+def test_a_frame_off_its_time_turns_the_swap_off_but_not_the_remake(seam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    c, _, _ = seam
+    video = tmp_path / "bframes.mp4"
+    _ffmpeg("-f", "lavfi", "-i", "testsrc2=s=320x192:r=30:d=2", "-f", "lavfi", "-i", "mandelbrot=s=320x192:r=30,trim=duration=1.5",
+            "-filter_complex", "[0:v]setsar=1[a];[1:v]setsar=1[b];[a][b]concat=n=2:v=1:a=0", "-c:v", "libx264", "-bf", "2",
+            "-pix_fmt", "yuv420p", "-video_track_timescale", "90000", str(video))
+    found = remake.analyze(video)
+    assert "variable" not in found
+    assert all(s["swappable"] for s in _remake(c, video)["shots"])
+
+    read = cuts.read
+
+    def late(*args, **kwargs):  # every second frame 1.2 ms late: steady enough to remake, not to swap
+        frames = read(*args, **kwargs)
+        return replace(frames, times=[t + 0.0012 * (i % 2) for i, t in enumerate(frames.times)])
+
+    monkeypatch.setattr(cuts, "read", late)
+    got = remake.analyze(video)
+    assert got["variable"] and "video" not in got and got["shots"] == found["shots"]  # no constant copy
+    made = _remake(c, video)
+    assert len(made["beats"]) == 2
+    assert all(not s["swappable"] and "variable frame rate" in s["why"] for s in made["shots"])
+
+
 def test_what_is_sent_to_this_computer_stays_on_it(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.2:9")
+    monkeypatch.delenv("SEAM_ALLOW_REMOTE_SWAP", raising=False)
     here = replace(Settings(), data_dir=tmp_path, comfy_base_url="http://127.0.0.1:8190")
     http = backends.make_client(here, backends.LOCAL)._low._client
     assert not http.trust_env and not http.follow_redirects and not http._mounts
     away = backends.make_client(replace(here, comfy_base_url="http://192.168.1.20:8189"), backends.LOCAL)._low._client
     assert away.trust_env and away.follow_redirects  # another machine keeps the SDK's own client
+    monkeypatch.setenv("SEAM_ALLOW_REMOTE_SWAP", "1")  # opted in: the photo goes there, so the same rule does
+    away = backends.make_client(replace(here, comfy_base_url="http://192.168.1.20:8189"), backends.LOCAL)._low._client
+    assert not away.trust_env and not away.follow_redirects and not away._mounts
+    assert backends.direct("http://gpu-box:8189") and not backends.direct(backends.CLOUD_URL)
+
+
+def _serve(seen: list[str], location: str = "") -> ThreadingHTTPServer:
+    """A node list, or with `location` a redirect there; every path asked is kept in `seen`."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen.append(self.path)
+            self.send_response(302 if location else 200)
+            if location:
+                self.send_header("Location", location + self.path)
+            body = b"" if location else b'{"KSampler": {}}'
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, args=(0.01,), daemon=True).start()
+    return httpd
+
+
+def test_reads_of_this_computer_take_no_proxy_and_no_redirect(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    for name in ("NO_PROXY", "no_proxy", "SEAM_ALLOW_REMOTE_SWAP"):
+        monkeypatch.delenv(name, raising=False)
+    there, here, proxied = [], [], []
+    second = _serve(there)
+    first = _serve(here, f"http://127.0.0.1:{second.server_port}")
+    sink = _serve(proxied)
+    try:
+        monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{sink.server_port}")
+        settings = replace(Settings(), data_dir=tmp_path)
+        url = f"http://127.0.0.1:{first.server_port}"
+        monkeypatch.setenv("SEAM_COMFYUI_URL", url)
+        assert model_status._fetch(settings, backends.LOCAL) is None and doctor._get(f"{url}/object_info") is None
+        assert len(here) == 2 and not there
+        url = f"http://127.0.0.1:{second.server_port}"
+        monkeypatch.setenv("SEAM_COMFYUI_URL", url)
+        assert model_status._fetch(settings, backends.LOCAL) == doctor._get(f"{url}/object_info") == {"KSampler": {}}
+        assert not proxied
+    finally:
+        for httpd in (first, second, sink):
+            httpd.shutdown()
+            httpd.server_close()
 
 
 def test_no_swap_starts_in_a_remake_being_deleted(seam, reel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -332,6 +426,9 @@ def test_nodes_installed_a_moment_ago_are_seen(seam, reel: Path, tmp_path: Path,
     have = {n["class_type"]: {} for n in swap.load_graph().values()}
     monkeypatch.setattr(model_status, "object_info", lambda _s, _b, refresh=False: have if refresh else {"KSampler": {}})
     assert e.create_swap(made["id"], 1, photo).status == "queued"
+    assert c.get("/api/swaps").json()["unavailable"] is None
+    monkeypatch.setattr(model_status, "object_info", lambda _s, _b, refresh=False: {"KSampler": {}})
+    assert "h3_character_swap" in c.get("/api/swaps").json()["unavailable"]  # still missing when asked again
 
 
 def test_a_shot_after_the_sound_ends(seam, tmp_path: Path):
@@ -430,6 +527,17 @@ def test_what_is_kept_and_for_how_long(seam, reel: Path, tmp_path: Path):
     assert {p.parent.name for p in root.glob("*/source.*")} == {used["id"], new["id"]}
     r = c.post("/api/swaps", json={"remake_id": old["id"], "shot": 1, "identity": photo, "consent": True})
     assert r.status_code == 422 and "no longer has this video" in r.json()["detail"]
+
+
+def test_a_video_with_no_shot_to_swap_says_why(seam, tmp_path: Path):
+    c, e, _ = seam
+    video = tmp_path / "quick.mp4"
+    _ffmpeg("-f", "lavfi", "-i", "color=c=black:s=320x192:r=24:d=0.75", "-f", "lavfi", "-i", "color=c=white:s=320x192:r=24:d=0.75",
+            "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0", "-pix_fmt", "yuv420p", str(video))
+    made = _remake(c, video)
+    assert not any(s["swappable"] for s in made["shots"])
+    assert made["notes"].count("no shot of this video can have its person swapped: under 1 s: stays a still") == 1
+    assert not list(e.settings.data_dir.glob("remakes/*/source.*"))
 
 
 def test_refused_in_words_on_cloud(seam, reel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

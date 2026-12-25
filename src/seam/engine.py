@@ -363,10 +363,7 @@ class Engine:
             raise ValueError(f"a sequence has {lo}-{hi} shots")
         if len(segments) != len(shots) - 1:
             raise ValueError(f"{len(shots)} shots need {len(shots) - 1} segments (one per hand-off)")
-        for shot in shots:
-            for key in ("first", "last", "clip"):
-                if shot.get(key) and not Path(shot[key]).is_file():
-                    raise ValueError(f"file not found: {Path(shot[key]).name}")
+        self._check_files(shots)
         width, height = media.output_size(*media.image_size(Path(shots[0]["last"])))
         cuts = [self._is_cut(seg) for seg in segments]
         self._check_shots(shots, cuts)
@@ -385,6 +382,7 @@ class Engine:
                 raise ValueError(f"segment {i + 1}: {e}") from e
             reqs.append(req)
         with self._seq_lock:
+            self._check_files(shots)  # a remake deleted since the first look took its files with it
             jobs = [self.submit(r, enqueue=False) if r else None for r in reqs]
             seq = self.store.create_sequence([self._shot_record(s) for s in shots],
                                              [j.id if j else None for j in jobs], width, height, story.strip())
@@ -397,6 +395,13 @@ class Engine:
         if not any(jobs):  # only cuts: nothing renders, the video joins at once
             self._queue.put(SEQ + seq.id)
         return seq
+
+    @staticmethod
+    def _check_files(shots: list[dict[str, Any]]) -> None:
+        for shot in shots:
+            for key in ("first", "last", "clip"):
+                if shot.get(key) and not Path(shot[key]).is_file():
+                    raise ValueError(f"file not found: {Path(shot[key]).name}")
 
     @staticmethod
     def _is_cut(segment: dict[str, Any]) -> bool:
