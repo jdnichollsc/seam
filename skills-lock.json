@@ -1,0 +1,33 @@
+{
+  "skills": {
+    "github-stacked-prs": {
+      "commit": "428d1192f83d536a9221bc2b8d4df1358088442a",
+      "computedHash": "3b1ac403ea40531eb76aecbdb91ec5d9511ba88abe0311db4231d75999ef1519",
+      "skillPath": "skills/github-stacked-prs/SKILL.md",
+      "source": "proyecto26/agent-coop-skills",
+      "sourceType": "github"
+    },
+    "github-writing-templates": {
+      "commit": "428d1192f83d536a9221bc2b8d4df1358088442a",
+      "computedHash": "cc47b66063498f5e183a8edb89053b0e70bce2536f0dfdcf3f40729b995ae082",
+      "skillPath": "skills/github-writing-templates/SKILL.md",
+      "source": "proyecto26/agent-coop-skills",
+      "sourceType": "github"
+    },
+    "player-one": {
+      "commit": "428d1192f83d536a9221bc2b8d4df1358088442a",
+      "computedHash": "7375890fbbe426187ab3bcbb0b82a6900b36aaefe0b68b86b0c9b1e77edf6e1f",
+      "skillPath": "skills/player-one/SKILL.md",
+      "source": "proyecto26/agent-coop-skills",
+      "sourceType": "github"
+    },
+    "player-two": {
+      "commit": "428d1192f83d536a9221bc2b8d4df1358088442a",
+      "computedHash": "aa33f0ec5f81f299b72091f0530418a8c7fb10e2b794391c77f4c53a5c59badf",
+      "skillPath": "skills/player-two/SKILL.md",
+      "source": "proyecto26/agent-coop-skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
