@@ -98,10 +98,12 @@ def missing_nodes(info: dict[str, Any], tier: str = swap.DEFAULT_TIER) -> str | 
         for node, field in ((swap.MASK_IMAGE, "mask"), (swap.MASK_SAVE, "images")):  # the mask export `fill` adds
             source, slot = graph[node]["inputs"][field]
             cls, target = graph[source]["class_type"], graph[node]["class_type"]
-            outputs = info[cls].get("output") or []
+            outputs = info[cls].get("output")
+            if isinstance(outputs, list) and slot >= len(outputs):  # a list is an answer: that socket is not there
+                return _other_version(cls, f"has no output {slot}")
             inputs = info[target].get("input", {})
             spec = {**inputs.get("required", {}), **inputs.get("optional", {})}.get(field)
-            given, taken = outputs[slot] if slot < len(outputs) else None, spec[0] if spec else None
+            given, taken = outputs[slot] if outputs else None, spec[0] if spec else None
             if isinstance(given, str) and isinstance(taken, str) and given != taken:  # otherwise: not checked
                 return _other_version(cls, f"gives {given} where {target}.{field} takes {taken}")
         return None

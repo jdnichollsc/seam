@@ -264,7 +264,12 @@ def _swap(args: argparse.Namespace) -> int:
         if not args.accept_licenses:
             raise SystemExit("read them, then add --accept-licenses (asked once)")
         call("POST", "/api/swaps/licenses", json={"accept": True})
-    args.out.parent.mkdir(parents=True, exist_ok=True)  # found now, not after minutes of rendering
+    if args.out.is_dir():
+        raise SystemExit(f"-o is a folder; give a file name: {args.out}")
+    try:
+        args.out.parent.mkdir(parents=True, exist_ok=True)  # found now, not after minutes of rendering
+    except OSError as e:
+        raise SystemExit(f"can't write to {args.out.parent}: {e}") from None
     with args.identity.open("rb") as fh:
         photo = call("POST", "/api/uploads", files={"file": (args.identity.name, fh, "image/png")})
     try:
@@ -281,7 +286,10 @@ def _swap(args: argparse.Namespace) -> int:
     if item["status"] != "succeeded":
         print(f"{item['status']}: {item.get('error')}", file=sys.stderr)
         return 1
-    args.out.write_bytes(http.get(item["url"]).content)
+    got = http.get(item["url"])
+    if got.status_code != 200:  # never an error page saved as the clip
+        raise SystemExit(f"the swap finished but its clip could not be fetched ({got.status_code}): {base}{item['url']}")
+    args.out.write_bytes(got.content)
     print(json.dumps({"out": str(args.out), "id": item["id"], "seed": item["seed"], "notes": item["notes"]}, indent=1))
     return 0
 
