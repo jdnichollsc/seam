@@ -228,15 +228,26 @@ export function SwapSteps({ hidden, remake, keep, start, shotsInForm, held, chos
   useEffect(() => {
     shown.current = true
     const sent = photos.current
+    const taken = new Set<string>()
     const leave = () => {  // a reload or a closed tab runs no cleanup; keepalive lets the request outlive the page
       for (const id of sent) {
-        if (!queued.current.has(id) && !heldNow.current.includes(id)) fetch(`/api/uploads/${id}`, { method: 'DELETE', keepalive: true }).catch(() => {})
+        if (queued.current.has(id) || heldNow.current.includes(id)) continue
+        taken.add(id)
+        fetch(`/api/uploads/${id}`, { method: 'DELETE', keepalive: true }).catch(() => {})
       }
     }
+    const back = (ev: PageTransitionEvent) => {  // shown again from the page cache: the photo `leave` took is gone
+      if (!ev.persisted || !taken.size) return
+      setPhoto((p) => (p && taken.has(p.id) ? null : p))
+      setConsent(false)
+      taken.clear()
+    }
     window.addEventListener('pagehide', leave)
+    window.addEventListener('pageshow', back)
     return () => {
       shown.current = false
       window.removeEventListener('pagehide', leave)
+      window.removeEventListener('pageshow', back)
       queueing.current.then(() => sent.splice(0).forEach(drop))
     }
   }, [drop])

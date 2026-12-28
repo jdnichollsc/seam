@@ -12,6 +12,7 @@ import shutil
 import tempfile
 import threading
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -644,12 +645,16 @@ class Engine:
                         job = self.submit(x, extra={"sequence_id": seq.id, "segment": k}, enqueue=False)
                         new_jobs.append(job)
                         segments.append(job.id)
+                dropped = [seq.shots[i] for i in range(n) if i not in order]
                 seq = self.store.update_sequence(seq_id, shots=shots, segments=segments, story=story,
                                                  status="running", error=None)
             except Exception:
                 for job in new_jobs:  # nothing half-written stays queued
                     self.store.update(job.id, status="cancelled", error="the sequence edit did not go through")
                 raise
+            for shot in dropped:  # a swapped clip and its stills go with their last use
+                if self.ai_edited(shot.get("clip")):
+                    self._free(Path(shot[key]).name for key in ("clip", "first", "last") if shot.get(key))
         for job in new_jobs:
             self._queue.put(job.id)
         if not new_jobs:  # only removed an end shot: every take is reused, the video just joins again
@@ -867,8 +872,9 @@ class Engine:
                 if job.extra.get("sequence_id") in gone:
                     self.store.update(job.id, extra={k: v for k, v in job.extra.items()
                                                      if k not in ("sequence_id", "segment")})
-            for name in freed:
-                self._forget_upload(name)
+            for marker in self.settings.uploads_dir.glob("*.swapped"):  # and any an earlier purge could not delete
+                freed.add(marker.with_suffix(".mp4").name)
+            self._free(freed)
         return {"removed": removed, "kept": kept}
 
     # -- shots ----------------------------------------------------------------------------------
@@ -1350,6 +1356,15 @@ class Engine:
             path.unlink(missing_ok=True)
             if path.suffix == ".mp4":
                 path.with_suffix(".swapped").unlink(missing_ok=True)
+
+    def _free(self, names: Iterable[str]) -> None:
+        """With `_seq_lock` held: `_forget_upload` each. One that is open elsewhere (Windows) stays for the next purge,
+        which finds a swapped clip again by its marker."""
+        for name in names:
+            try:
+                self._forget_upload(name)
+            except OSError:
+                continue
 
     def used_swap(self, swap_id: str, names: list[str]) -> None:
         """A swap's video was copied into the uploads: `names` are the clip, then its first and last frames."""

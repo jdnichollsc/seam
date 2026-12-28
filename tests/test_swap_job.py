@@ -331,6 +331,51 @@ def test_a_swapped_clip_goes_when_the_trash_takes_its_last_use(seam, reel: Path,
     assert all((uploads / made["beats"][0]["shot"][k]).is_file() for k in ("clip", "first", "last"))  # not swapped: stays
 
 
+def _used_in_a_sequence(c: TestClient, e: Engine, reel: Path, tmp_path: Path):
+    """A three-shot sequence of cuts with a swapped clip in the middle, its remake deleted: (sequence, the swapped
+    clip, its two stills and its marker, the files of the plain shot)."""
+    made = _remake(c, reel)
+    item = e.create_swap(made["id"], 2, _photo(c, tmp_path))
+    _run(e)
+    up = c.post(f"/api/swaps/{item.id}/use").json()
+    uploads = e.settings.uploads_dir
+    mine = [uploads / up[k] for k in ("clip", "first", "last")]
+    mine.append(mine[0].with_suffix(".swapped"))
+    plain = made["beats"][0]["shot"]
+    shots = [{"first": str(uploads / s["first"]), "last": str(uploads / s["last"]), "clip": str(uploads / s["clip"])}
+             for s in (plain, up, plain)]
+    seq = e.store.create_sequence(shots, [None, None], 320, 192)
+    e.store.update_sequence(seq.id, status="succeeded")
+    assert c.delete(f"/api/remakes/{made['id']}").status_code == 204 and all(p.is_file() for p in mine)
+    return seq, mine, [uploads / plain[k] for k in ("clip", "first", "last")]
+
+
+def test_a_swapped_shot_taken_out_of_a_sequence_leaves_no_files(seam, reel: Path, tmp_path: Path):
+    c, e, _ = seam
+    seq, mine, plain = _used_in_a_sequence(c, e, reel, tmp_path)
+    e.edit_sequence(seq.id, [0, 2])
+    assert not any(p.exists() for p in mine) and all(p.is_file() for p in plain)
+
+
+def test_a_swapped_clip_that_is_open_waits_for_the_next_purge(seam, reel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    c, e, _ = seam
+    seq, mine, _ = _used_in_a_sequence(c, e, reel, tmp_path)
+    e.trash_sequence(seq.id)
+    forget, tried = e._forget_upload, []
+
+    def held(name: str, but: str = "") -> None:  # as Windows answers for a file a player still has open
+        if name == mine[0].name and not tried:
+            tried.append(name)
+            raise PermissionError(name)
+        forget(name, but)
+
+    monkeypatch.setattr(e, "_forget_upload", held)
+    assert e.purge_trash(everything=True) == {"removed": 1, "kept": 0}  # the purge itself went through
+    assert mine[0].is_file() and mine[3].is_file()
+    assert e.purge_trash(everything=True) == {"removed": 0, "kept": 0}
+    assert not any(p.exists() for p in mine)
+
+
 def test_a_copy_no_sequence_uses_goes_with_the_remake(seam, reel: Path, tmp_path: Path):
     c, e, _ = seam
     made = _remake(c, reel)
