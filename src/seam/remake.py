@@ -74,7 +74,8 @@ def analyze(video: Path, work: Path | None = None) -> dict[str, Any]:
             "cuts": [c.frame for c in found],
             # a swap puts frames back one for one, so it takes the stricter check
             **({"variable": True} if swapframes.constant_rate(
-                swapframes.Clock(times=frames.times, tick=frames.tick, rate=frames.fps, average=0.0)) is False else {})}
+                swapframes.Clock(times=frames.times, tick=frames.tick, rate=frames.fps, average=info.average)) is False
+               else {})}
 
 
 def beats(shots: list[dict[str, float]], most: int = MAX_BEATS, longest: float | None = None) -> list[dict[str, float]]:

@@ -334,6 +334,24 @@ def test_a_frame_off_its_time_turns_the_swap_off_but_not_the_remake(seam, tmp_pa
     assert all(not s["swappable"] and "variable frame rate" in s["why"] for s in made["shots"])
 
 
+def test_an_average_rate_off_the_stated_one_turns_the_swap_off(seam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    c, _, _ = seam
+    video = tmp_path / "plain.mp4"
+    _ffmpeg("-f", "lavfi", "-i", "testsrc2=s=320x192:r=30:d=2", "-f", "lavfi", "-i", "mandelbrot=s=320x192:r=30,trim=duration=1.5",
+            "-filter_complex", "[0:v]setsar=1[a];[1:v]setsar=1[b];[a][b]concat=n=2:v=1:a=0", "-c:v", "libx264",
+            "-pix_fmt", "yuv420p", str(video))
+    info = media.probe(video)
+    assert abs(info.average - info.fps) < 0.01 * info.fps and "variable" not in remake.analyze(video)
+    probe = media.probe
+    # frames on their times, but fewer of them than the stated rate over the stream's length (a last frame held long)
+    monkeypatch.setattr(media, "probe", lambda path: replace(probe(path), average=probe(path).average * 27.5 / 30))
+    got = remake.analyze(video)
+    assert got["variable"] and "video" not in got  # no constant copy: the remake itself is unchanged
+    made = _remake(c, video)
+    assert len(made["beats"]) == 2
+    assert all(not s["swappable"] and "variable frame rate" in s["why"] for s in made["shots"])
+
+
 def test_what_is_sent_to_this_computer_stays_on_it(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.2:9")
     monkeypatch.delenv("SEAM_ALLOW_REMOTE_SWAP", raising=False)
