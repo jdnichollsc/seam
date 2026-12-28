@@ -8,14 +8,16 @@ import os
 import subprocess
 import threading
 import time
+import types
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from seam import backend as backends, downloads, media, models as model_status, server, swap, swaprun
+from seam import backend as backends, cuts, doctor, downloads, media, models as model_status, remake, server, swap, swaprun
 from seam import swapframes as sf
 from seam.config import Settings
 from seam.doctor import model_files
@@ -98,6 +100,10 @@ def seam(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     e = Engine(s, JobStore(s.db_path), client=comfy)
     monkeypatch.setattr(server, "engine", e)
     monkeypatch.setattr(server, "settings", s)
+    for name, folder in (("outputs", s.outputs_dir), ("uploads", s.uploads_dir)):  # mounted at import, on the real folders
+        files = next(r.app for r in server.app.routes if getattr(r, "name", "") == name)
+        monkeypatch.setattr(files, "directory", folder)
+        monkeypatch.setattr(files, "all_directories", [folder])
     monkeypatch.setattr(model_status, "object_info", lambda _s, _b, refresh=False: None)
     return TestClient(server.app, base_url="http://127.0.0.1:7860"), e, comfy
 
@@ -188,6 +194,22 @@ def test_a_node_that_does_not_take_what_is_sent():
     assert "does not take resolution '768'" in swaprun.missing_nodes(old) and swap.PACK_COMMIT[:7] in swaprun.missing_nodes(old)
     multi = {**have, "SelectCLIPDevice": {"input": {"required": {"device": ["COMBO", {"options": ["cpu", "gpu:0"]}]}}}}
     assert "does not take device 'default'" in swaprun.missing_nodes(multi)
+
+
+def test_a_mask_socket_of_another_type():
+    have = _node_list()
+    assert swaprun.missing_nodes(have) is None
+    other = {**have, "H3CharacterSwapExpandMask": {**have["H3CharacterSwapExpandMask"], "output": ["IMAGE", "IMAGE"]}}
+    why = swaprun.missing_nodes(other)
+    assert "H3CharacterSwapExpandMask node gives IMAGE" in why and "version differs" in why and swap.PACK_COMMIT[:7] in why
+    old = {**have, "MaskToImage": {**have["MaskToImage"], "output": ["LATENT"]}}
+    assert "MaskToImage node gives LATENT" in swaprun.missing_nodes(old) and "Update ComfyUI" in swaprun.missing_nodes(old)
+    gone = {**have, "MaskToImage": {**have["MaskToImage"], "output": []}}  # a list is an answer: the socket is not there
+    assert "MaskToImage node has no output 0" in swaprun.missing_nodes(gone)
+    assert "H3CharacterSwapExpandMask node has no output" in swaprun.missing_nodes(
+        {**have, "H3CharacterSwapExpandMask": {**have["H3CharacterSwapExpandMask"], "output": []}})
+    assert swaprun.missing_nodes({cls: {} for cls in have}) is None  # no socket data: not checked
+    assert swaprun.missing_nodes({**other, "MaskToImage": {}}) is None  # nor with one end unknown
 
 
 # -- the clip that is sent -----------------------------------------------------------------------
@@ -343,6 +365,24 @@ def test_deleting_a_remake_takes_its_footage_but_not_what_a_sequence_uses(seam, 
     assert {p.name for p in e.settings.uploads_dir.iterdir()} == {used}
 
 
+def test_no_sequence_is_made_of_a_remake_deleted_meanwhile(seam, reel: Path, monkeypatch: pytest.MonkeyPatch):
+    c, e, _ = seam
+    made = _remake(c, reel)
+    up = e.settings.uploads_dir
+    shots = [{k: str(up / (s.get(k) or s["image"])) for k in ("first", "last")} | ({"clip": str(up / s["clip"])} if "clip" in s else {})
+             for s in made["draft"]["shots"]]
+    check = e._check_shots
+
+    def deleted_after(*args) -> None:
+        check(*args)
+        e.remove_remake(made["id"])
+
+    monkeypatch.setattr(e, "_check_shots", deleted_after)
+    with pytest.raises(ValueError, match="file not found"):
+        e.create_sequence(shots, made["draft"]["segments"])
+    assert e.store.list_sequences() == []
+
+
 def test_a_file_in_use_can_be_deleted_on_a_second_try(seam, reel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     c, e, _ = seam
     made, photo = _remake(c, reel), _photo(c, tmp_path)
@@ -381,13 +421,106 @@ def test_a_variable_rate_video_is_not_offered(seam):
     assert "variable frame rate" in off and not any(s["swappable"] for s in out)
 
 
+def test_a_frame_off_its_time_turns_the_swap_off_but_not_the_remake(seam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    c, _, _ = seam
+    video = tmp_path / "bframes.mp4"
+    _ffmpeg("-f", "lavfi", "-i", "testsrc2=s=320x192:r=30:d=2", "-f", "lavfi", "-i", "mandelbrot=s=320x192:r=30,trim=duration=1.5",
+            "-filter_complex", "[0:v]setsar=1[a];[1:v]setsar=1[b];[a][b]concat=n=2:v=1:a=0", "-c:v", "libx264", "-bf", "2",
+            "-pix_fmt", "yuv420p", "-video_track_timescale", "90000", str(video))
+    found = remake.analyze(video)
+    assert "variable" not in found
+    assert all(s["swappable"] for s in _remake(c, video)["shots"])
+
+    read = cuts.read
+
+    def late(*args, **kwargs):  # every second frame 1.2 ms late: steady enough to remake, not to swap
+        frames = read(*args, **kwargs)
+        return replace(frames, times=[t + 0.0012 * (i % 2) for i, t in enumerate(frames.times)])
+
+    monkeypatch.setattr(cuts, "read", late)
+    got = remake.analyze(video)
+    assert got["variable"] and "video" not in got and got["shots"] == found["shots"]  # no constant copy
+    made = _remake(c, video)
+    assert len(made["beats"]) == 2
+    assert all(not s["swappable"] and "variable frame rate" in s["why"] for s in made["shots"])
+
+
+def test_an_average_rate_off_the_stated_one_turns_the_swap_off(seam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    c, _, _ = seam
+    video = tmp_path / "plain.mp4"
+    _ffmpeg("-f", "lavfi", "-i", "testsrc2=s=320x192:r=30:d=2", "-f", "lavfi", "-i", "mandelbrot=s=320x192:r=30,trim=duration=1.5",
+            "-filter_complex", "[0:v]setsar=1[a];[1:v]setsar=1[b];[a][b]concat=n=2:v=1:a=0", "-c:v", "libx264",
+            "-pix_fmt", "yuv420p", str(video))
+    info = media.probe(video)
+    assert abs(info.average - info.fps) < 0.01 * info.fps and "variable" not in remake.analyze(video)
+    probe = media.probe
+    # frames on their times, but fewer of them than the stated rate over the stream's length (a last frame held long)
+    monkeypatch.setattr(media, "probe", lambda path: replace(probe(path), average=probe(path).average * 27.5 / 30))
+    got = remake.analyze(video)
+    assert got["variable"] and "video" not in got  # no constant copy: the remake itself is unchanged
+    made = _remake(c, video)
+    assert len(made["beats"]) == 2
+    assert all(not s["swappable"] and "variable frame rate" in s["why"] for s in made["shots"])
+
+
 def test_what_is_sent_to_this_computer_stays_on_it(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.2:9")
+    monkeypatch.delenv("SEAM_ALLOW_REMOTE_SWAP", raising=False)
     here = replace(Settings(), data_dir=tmp_path, comfy_base_url="http://127.0.0.1:8190")
     http = backends.make_client(here, backends.LOCAL)._low._client
     assert not http.trust_env and not http.follow_redirects and not http._mounts
     away = backends.make_client(replace(here, comfy_base_url="http://192.168.1.20:8189"), backends.LOCAL)._low._client
     assert away.trust_env and away.follow_redirects  # another machine keeps the SDK's own client
+    monkeypatch.setenv("SEAM_ALLOW_REMOTE_SWAP", "1")  # opted in: the photo goes there, so the same rule does
+    away = backends.make_client(replace(here, comfy_base_url="http://192.168.1.20:8189"), backends.LOCAL)._low._client
+    assert not away.trust_env and not away.follow_redirects and not away._mounts
+    assert backends.direct("http://gpu-box:8189") and not backends.direct(backends.CLOUD_URL)
+
+
+def _serve(seen: list[str], location: str = "") -> ThreadingHTTPServer:
+    """A node list, or with `location` a redirect there; every path asked is kept in `seen`."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen.append(self.path)
+            self.send_response(302 if location else 200)
+            if location:
+                self.send_header("Location", location + self.path)
+            body = b"" if location else b'{"KSampler": {}}'
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, args=(0.01,), daemon=True).start()
+    return httpd
+
+
+def test_reads_of_this_computer_take_no_proxy_and_no_redirect(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    for name in ("NO_PROXY", "no_proxy", "SEAM_ALLOW_REMOTE_SWAP"):
+        monkeypatch.delenv(name, raising=False)
+    there, here, proxied = [], [], []
+    second = _serve(there)
+    first = _serve(here, f"http://127.0.0.1:{second.server_port}")
+    sink = _serve(proxied)
+    try:
+        monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{sink.server_port}")
+        settings = replace(Settings(), data_dir=tmp_path)
+        url = f"http://127.0.0.1:{first.server_port}"
+        monkeypatch.setenv("SEAM_COMFYUI_URL", url)
+        assert model_status._fetch(settings, backends.LOCAL) is None and doctor._get(f"{url}/object_info") is None
+        assert len(here) == 2 and not there
+        url = f"http://127.0.0.1:{second.server_port}"
+        monkeypatch.setenv("SEAM_COMFYUI_URL", url)
+        assert model_status._fetch(settings, backends.LOCAL) == doctor._get(f"{url}/object_info") == {"KSampler": {}}
+        assert not proxied
+    finally:
+        for httpd in (first, second, sink):
+            httpd.shutdown()
+            httpd.server_close()
 
 
 def test_no_swap_starts_in_a_remake_being_deleted(seam, reel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -422,6 +555,23 @@ def test_nodes_installed_a_moment_ago_are_seen(seam, reel: Path, tmp_path: Path,
     have = {n["class_type"]: {} for n in swaprun.sent_graph().values()}
     monkeypatch.setattr(model_status, "object_info", lambda _s, _b, refresh=False: have if refresh else {"KSampler": {}})
     assert e.create_swap(made["id"], 1, photo).status == "queued"
+    assert c.get("/api/swaps").json()["unavailable"] is None
+    monkeypatch.setattr(model_status, "object_info", lambda _s, _b, refresh=False: {"KSampler": {}})
+    assert "h3_character_swap" in c.get("/api/swaps").json()["unavailable"]  # still missing when asked again
+
+
+@pytest.mark.parametrize(("offered", "asked", "status"), [("768", "480", 409), ("480", "480", 201), ("480", "768", 409)])
+def test_readiness_checks_the_quality_asked_for(seam, reel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                offered: str, asked: str, status: int):
+    c, e, _ = seam
+    made, photo = _remake(c, reel), _photo(c, tmp_path)
+    info = _node_list()
+    info["H3CharacterSwapPrepareVideo"]["input"]["required"]["resolution"] = [[offered], {}]
+    monkeypatch.setattr(model_status, "object_info", lambda _s, _b, refresh=False: info)
+    r = c.post("/api/swaps", json={"remake_id": made["id"], "shot": 1, "identity": photo, "consent": True, "tier": asked})
+    assert r.status_code == status, r.text
+    if status == 409:
+        assert f"does not take resolution '{asked}'" in r.json()["detail"] and e.store.list_swaps() == []
 
 
 def test_a_shot_after_the_sound_ends(seam, tmp_path: Path):
@@ -522,6 +672,17 @@ def test_what_is_kept_and_for_how_long(seam, reel: Path, tmp_path: Path):
     assert r.status_code == 422 and "no longer has this video" in r.json()["detail"]
 
 
+def test_a_video_with_no_shot_to_swap_says_why(seam, tmp_path: Path):
+    c, e, _ = seam
+    video = tmp_path / "quick.mp4"
+    _ffmpeg("-f", "lavfi", "-i", "color=c=black:s=320x192:r=24:d=0.75", "-f", "lavfi", "-i", "color=c=white:s=320x192:r=24:d=0.75",
+            "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0", "-pix_fmt", "yuv420p", str(video))
+    made = _remake(c, video)
+    assert not any(s["swappable"] for s in made["shots"])
+    assert made["notes"].count("no shot of this video can have its person swapped: under 1 s: stays a still") == 1
+    assert not list(e.settings.data_dir.glob("remakes/*/source.*"))
+
+
 def test_refused_in_words_on_cloud(seam, reel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     c, e, _ = seam
     made, photo = _remake(c, reel), _photo(c, tmp_path)
@@ -561,14 +722,24 @@ def test_the_cli_stops_at_the_licenses(seam, reel: Path, tmp_path: Path, monkeyp
     _photo(c, tmp_path)  # leaves face.png
     (e.settings.data_dir / "licenses.json").unlink()
     monkeypatch.setattr(httpx, "Client", lambda **_: c)
-    monkeypatch.setattr(cli.time, "sleep", lambda _: _run(e))
-    argv = ["swap", made["id"], str(tmp_path / "face.png"), "--shot", "1", "--consent", "-o", str(tmp_path / "out.mp4")]
+    # cli's own name only: on Linux, waiting for ffmpeg calls time.sleep too
+    monkeypatch.setattr(cli, "time", types.SimpleNamespace(sleep=lambda _: _run(e)))
+    argv = ["swap", made["id"], str(tmp_path / "face.png"), "--shot", "1", "--consent", "-o", str(tmp_path / "new" / "out.mp4")]
     with pytest.raises(SystemExit, match="--accept-licenses"):
         cli.main(argv)
     out = capsys.readouterr().out
     assert "SAM License: https://" in out and "excludes the US" in out and e.store.list_swaps() == []
-    assert cli.main([*argv, "--accept-licenses"]) == 0 and (tmp_path / "out.mp4").is_file()
+    assert cli.main([*argv, "--accept-licenses"]) == 0
+    assert media.probe(tmp_path / "new" / "out.mp4").width == 320  # the clip itself, not an error page saved as .mp4
     assert downloads.swap_licenses(e.settings.data_dir)["accepted"]
+    done = len(e.store.list_swaps())
+    with pytest.raises(SystemExit, match="is a folder"):  # found before anything is sent or rendered
+        cli.main([*argv[:-1], str(tmp_path)])
+    assert len(e.store.list_swaps()) == done
+    monkeypatch.setattr(c, "get", lambda url, **kw: httpx.Response(404))  # only the download: the calls go through request
+    with pytest.raises(SystemExit, match="could not be fetched"):
+        cli.main([*argv[:-1], str(tmp_path / "lost.mp4")])
+    assert not (tmp_path / "lost.mp4").exists()
 
 
 def test_mcp_returns_the_licenses_until_the_user_says_yes(monkeypatch: pytest.MonkeyPatch):
@@ -605,6 +776,10 @@ def _node_list(without: tuple[str, ...] = ()) -> dict:
         options = info[cls]["input"]["required"].setdefault(field, [[]])[0]
         if name not in without:
             options.append(name)
+    info["H3CharacterSwapExpandMask"]["output"] = ["MASK", "IMAGE"]  # the sockets of the mask export
+    info["MaskToImage"]["output"] = ["IMAGE"]
+    info["MaskToImage"]["input"]["required"]["mask"] = ["MASK"]
+    info["SaveImage"]["input"]["required"]["images"] = ["IMAGE"]
     return info
 
 

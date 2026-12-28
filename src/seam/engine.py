@@ -363,10 +363,7 @@ class Engine:
             raise ValueError(f"a sequence has {lo}-{hi} shots")
         if len(segments) != len(shots) - 1:
             raise ValueError(f"{len(shots)} shots need {len(shots) - 1} segments (one per hand-off)")
-        for shot in shots:
-            for key in ("first", "last", "clip"):
-                if shot.get(key) and not Path(shot[key]).is_file():
-                    raise ValueError(f"file not found: {Path(shot[key]).name}")
+        self._check_files(shots)
         width, height = media.output_size(*media.image_size(Path(shots[0]["last"])))
         cuts = [self._is_cut(seg) for seg in segments]
         self._check_shots(shots, cuts)
@@ -385,6 +382,7 @@ class Engine:
                 raise ValueError(f"segment {i + 1}: {e}") from e
             reqs.append(req)
         with self._seq_lock:
+            self._check_files(shots)  # a remake deleted since the first look took its files with it
             jobs = [self.submit(r, enqueue=False) if r else None for r in reqs]
             seq = self.store.create_sequence([self._shot_record(s) for s in shots],
                                              [j.id if j else None for j in jobs], width, height, story.strip())
@@ -397,6 +395,13 @@ class Engine:
         if not any(jobs):  # only cuts: nothing renders, the video joins at once
             self._queue.put(SEQ + seq.id)
         return seq
+
+    @staticmethod
+    def _check_files(shots: list[dict[str, Any]]) -> None:
+        for shot in shots:
+            for key in ("first", "last", "clip"):
+                if shot.get(key) and not Path(shot[key]).is_file():
+                    raise ValueError(f"file not found: {Path(shot[key]).name}")
 
     @staticmethod
     def _is_cut(segment: dict[str, Any]) -> bool:
@@ -1180,24 +1185,25 @@ class Engine:
             raise ValueError("Seam no longer has this video, or it had no shot to swap: open it again with its own footage")
         return source
 
-    def swap_unavailable(self, refresh: bool = False) -> str | None:
+    def swap_unavailable(self, refresh: bool = False, tier: str = swap.DEFAULT_TIER) -> str | None:
         """Why the person in a shot can't be swapped here, in words; None when it can or ComfyUI could not be asked.
         `refresh`: ask ComfyUI again instead of using the node list of up to 5 minutes ago."""
         if why := swaprun.not_local(self.settings):
             return why
         info = model_status.object_info(self.settings, backends.LOCAL, refresh=refresh)
-        return (swaprun.missing_nodes(info) or swaprun.missing_files(info)) if info else None
+        return (swaprun.missing_nodes(info, tier) or swaprun.missing_files(info)) if info else None
 
     def create_swap(self, remake_id: str, shot: int, identity: str, prompt: str = "", point: list[float] | None = None,
                     recover: bool = False, tier: str = swap.DEFAULT_TIER, seed: int | None = None) -> SwapRecord:
         """Replace the person in one source shot of a footage remake. `identity`: an uploaded photo's name."""
-        if self.swap_unavailable() and (why := self.swap_unavailable(refresh=True)):  # the nodes may be installed by now
+        if tier not in swap.TIERS:
+            raise ValueError(f"tier is one of {', '.join(swap.TIERS)}")
+        # asked again when something is missing: the nodes may be installed by now
+        if self.swap_unavailable(tier=tier) and (why := self.swap_unavailable(refresh=True, tier=tier)):
             raise SwapUnavailable(why)
         if not swap_licenses(self.settings.data_dir)["accepted"]:  # also for weights installed another way
             raise SwapUnavailable("accept the person swap's model licenses first: they are listed by GET /api/swaps "
                                   "(`seam swap --accept-licenses`, or accept_licenses in swap_person)")
-        if tier not in swap.TIERS:
-            raise ValueError(f"tier is one of {', '.join(swap.TIERS)}")
         with self._seq_lock:  # a remake being deleted or purged takes no new swap
             self._remake_source(remake_id)
             if not (self.settings.uploads_dir / identity).is_file():  # deleted with another swap a moment ago

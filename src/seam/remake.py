@@ -9,7 +9,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from . import cuts, media
+from . import cuts, media, swapframes
 
 MAX_SECONDS = 180.0
 MAX_BYTES = 200 * 1024 * 1024
@@ -31,8 +31,9 @@ def analyze(video: Path, work: Path | None = None) -> dict[str, Any]:
     dissolve, a whip, smoke) as `{start, end, start_frame, end_frame, kind}`. Those are told, not acted on: the
     detector takes some camera moves for one, so a shot is never split at one. `cuts` is the first frame after every
     cut, those too close together to end a shot included. A variable-rate video is analysed
-    as a constant-rate copy made in `work` (then `video` names the copy, `notes` says so and `variable` is True); without `work` it is
-    refused."""
+    as a constant-rate copy made in `work` (then `video` names the copy, `notes` says so and `variable` is True);
+    without `work` it is refused. `variable` is also True, with no copy, when the video is steady enough to remake
+    but a frame sits too far off its time for a person to be swapped in it."""
     info = media.probe(video)
     if info.duration > MAX_SECONDS + 0.05:
         raise ValueError(f"a reference video is up to {MAX_SECONDS / 60:g} minutes (this one is {info.duration:.0f} s)")
@@ -70,7 +71,11 @@ def analyze(video: Path, work: Path | None = None) -> dict[str, Any]:
               "still": round(cuts.stillest(frames.gray, fa, fb, skip) / fps, 3)} for a, b, fa, fb in parts]
     return {"source": {"duration": round(info.duration, 3), "fps": round(fps, 3), "width": info.width,
                        "height": info.height, "has_audio": info.has_audio}, "shots": shots, "handoffs": handoffs,
-            "cuts": [c.frame for c in found]}
+            "cuts": [c.frame for c in found],
+            # a swap puts frames back one for one, so it takes the stricter check
+            **({"variable": True} if swapframes.constant_rate(
+                swapframes.Clock(times=frames.times, tick=frames.tick, rate=frames.fps, average=info.average)) is False
+               else {})}
 
 
 def beats(shots: list[dict[str, float]], most: int = MAX_BEATS, longest: float | None = None) -> list[dict[str, float]]:

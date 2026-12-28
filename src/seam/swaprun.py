@@ -75,22 +75,37 @@ def not_local(settings: Settings) -> str | None:
     return None
 
 
-def sent_graph() -> dict[str, Any]:
+def sent_graph(tier: str = swap.DEFAULT_TIER) -> dict[str, Any]:
     """The graph as a run sends it (`fill` adds nodes and sets values), to check a ComfyUI against."""
-    return swap.fill(swap.load_graph(), swap.Options(video="", identity="", frames=1, prefix=""))
+    return swap.fill(swap.load_graph(), swap.Options(video="", identity="", frames=1, prefix="", tier=tier))
 
 
-def missing_nodes(info: dict[str, Any]) -> str | None:
-    """What ComfyUI lacks to run the graph, in words, from its live node list."""
-    graph = sent_graph()
+def _other_version(cls: str, what: str) -> str:
+    return (f"ComfyUI's {cls} node {what}: its version differs from the one Seam uses. "
+            + (f"Install commit {swap.PACK_COMMIT[:7]} of {swap.PACK_REPO}." if cls.startswith("H3") else "Update ComfyUI."))
+
+
+def missing_nodes(info: dict[str, Any], tier: str = swap.DEFAULT_TIER) -> str | None:
+    """What ComfyUI lacks to run the graph at this quality, in words, from its live node list."""
+    graph = sent_graph(tier)
     missing = sorted({n["class_type"] for n in graph.values()} - set(info))
     if not missing:  # the nodes are there: do they take the values that are sent?
         for cls, field in (("H3CharacterSwapPrepareVideo", "resolution"), ("SelectCLIPDevice", "device")):
             value = next(n["inputs"][field] for n in graph.values() if n["class_type"] == cls)
             offered = _listed(info, cls, field)
             if offered is not None and value not in offered:
-                return (f"ComfyUI's {cls} node does not take {field} {value!r}: its version differs from the one Seam uses. "
-                        + (f"Install commit {swap.PACK_COMMIT[:7]} of {swap.PACK_REPO}." if cls.startswith("H3") else "Update ComfyUI."))
+                return _other_version(cls, f"does not take {field} {value!r}")
+        for node, field in ((swap.MASK_IMAGE, "mask"), (swap.MASK_SAVE, "images")):  # the mask export `fill` adds
+            source, slot = graph[node]["inputs"][field]
+            cls, target = graph[source]["class_type"], graph[node]["class_type"]
+            outputs = info[cls].get("output")
+            if isinstance(outputs, list) and slot >= len(outputs):  # a list is an answer: that socket is not there
+                return _other_version(cls, f"has no output {slot}")
+            inputs = info[target].get("input", {})
+            spec = {**inputs.get("required", {}), **inputs.get("optional", {})}.get(field)
+            given, taken = outputs[slot] if outputs else None, spec[0] if spec else None
+            if isinstance(given, str) and isinstance(taken, str) and given != taken:  # otherwise: not checked
+                return _other_version(cls, f"gives {given} where {target}.{field} takes {taken}")
         return None
     if any(m.startswith("H3CharacterSwap") for m in missing):
         return (f"ComfyUI does not have the h3_character_swap nodes. Install them from {swap.PACK_REPO} "

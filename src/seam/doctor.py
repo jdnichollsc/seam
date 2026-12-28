@@ -46,8 +46,9 @@ def _choices(info: dict | None, node: str, field: str) -> list:
 
 
 def _get(url: str, headers: dict[str, str] | None = None) -> dict | None:
+    send = backends.direct_opener.open if backends.direct(url) else urllib.request.urlopen
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, headers=headers or {}), timeout=10) as r:
+        with send(urllib.request.Request(url, headers=headers or {}), timeout=10) as r:
             return json.loads(r.read() or b"{}")
     except Exception:
         return None
