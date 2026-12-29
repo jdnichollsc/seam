@@ -557,7 +557,10 @@ async def use_job(job_id: str, full: bool = True) -> dict[str, Any]:
     if not src.is_file():
         raise HTTPException(404, "that take's video is no longer on disk")
     with tempfile.TemporaryDirectory() as tmp:
-        return await _clip_out(src, "mid", Path(tmp))
+        out = await _clip_out(src, "mid", Path(tmp))
+    if full and job.extra.get("merged") and any(_engine().ai_edited(job.params.get(k)) for k in ("clip_a", "clip_b")):
+        _engine().mark_ai_edited(out["clip"])
+    return out
 
 
 @app.get("/api/jobs/{job_id}")
@@ -851,6 +854,15 @@ def _swap_offer(found: dict[str, Any], src: Path, folder: Path, beats: list[dict
     return {"shots": shots}
 
 
+def _seen(made: dict[str, Any]) -> dict[str, Any]:
+    """`seen`: per swap quality, the part of the frame the model sees, `[x, y, w, h]` in the pixels a click uses.
+    Worked out on each answer, so drafts saved before have it too."""
+    if "shots" not in made:
+        return {}
+    width, height = made["source"]["width"], made["source"]["height"]
+    return {"seen": {t: list(swap.seen_area(width, height, *swap.canvas(t, width, height))) for t in swap.TIERS}}
+
+
 @app.post("/api/remakes", status_code=201)
 async def create_remake(file: UploadFile = File(...), footage: bool = False, max_beats: int = remake.MAX_BEATS) -> dict[str, Any]:
     """A reference video (up to 3 minutes, 200 MB) as a sequence draft: its cuts become the shots, joined by
@@ -887,7 +899,7 @@ async def create_remake(file: UploadFile = File(...), footage: bool = False, max
     except Exception as e:  # noqa: BLE001
         shutil.rmtree(folder, ignore_errors=True)
         raise HTTPException(400, f"not a readable video: {e}"[:300]) from e
-    return out
+    return {**out, **_seen(out)}
 
 
 @app.get("/api/remakes/{remake_id}")
@@ -895,7 +907,8 @@ def get_remake(remake_id: str) -> dict[str, Any]:
     saved = settings.data_dir / "remakes" / remake_id / "remake.json"
     if not REMAKE_ID.match(remake_id) or not saved.is_file():
         raise HTTPException(404, "no such remake")
-    return json.loads(saved.read_text(encoding="utf-8"))
+    made = json.loads(saved.read_text(encoding="utf-8"))
+    return {**made, **_seen(made)}
 
 
 @app.delete("/api/remakes/{remake_id}", status_code=204)
@@ -985,6 +998,22 @@ def get_swap(swap_id: str) -> dict[str, Any]:
 @app.post("/api/swaps/{swap_id}/cancel")
 def cancel_swap(swap_id: str) -> dict[str, Any]:
     return _swap_out(_swap_call(lambda: _engine().cancel_swap(swap_id)))
+
+
+@app.post("/api/swaps/{swap_id}/use")
+async def use_swap(swap_id: str) -> dict[str, Any]:
+    """A finished swap's video as an ordinary clip upload (a copy), so it can be a shot of a sequence: what
+    POST /api/uploads?role=mid answers. Deleting the swap or its remake never breaks a sequence that uses it."""
+    item = _swap_call(lambda: _engine()._swap(swap_id))
+    if item.status != "succeeded" or not item.video:
+        raise HTTPException(409, "that swap has not finished")
+    src = settings.outputs_dir / "swaps" / item.video
+    if not src.is_file():
+        raise HTTPException(404, "that swap's video is no longer on disk")
+    with tempfile.TemporaryDirectory() as tmp:
+        out = await _clip_out(src, "mid", Path(tmp))
+    _swap_call(lambda: _engine().used_swap(swap_id, [out["clip"], out["first"], out["last"]]))
+    return out
 
 
 @app.delete("/api/swaps/{swap_id}", status_code=204)

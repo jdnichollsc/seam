@@ -12,6 +12,7 @@ import shutil
 import tempfile
 import threading
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -110,6 +111,7 @@ class Engine:
         self._rough_lock = threading.Lock()
         self._seq_lock = threading.Lock()  # sequence pointer swaps vs the worker's reconcile
         self._writing: set[str] = set()  # worker: the take or join whose files are being written, even if cancelled
+        self._held: set[str] = set()  # uploads a purge could not delete: open elsewhere
         self._submit_lock = threading.Lock()  # cancel vs submit: a cancelled take never reaches the GPU
         self._worker = threading.Thread(target=self._run, daemon=True, name="seam-engine")
 
@@ -644,12 +646,16 @@ class Engine:
                         job = self.submit(x, extra={"sequence_id": seq.id, "segment": k}, enqueue=False)
                         new_jobs.append(job)
                         segments.append(job.id)
+                dropped = [seq.shots[i] for i in range(n) if i not in order]
                 seq = self.store.update_sequence(seq_id, shots=shots, segments=segments, story=story,
                                                  status="running", error=None)
             except Exception:
                 for job in new_jobs:  # nothing half-written stays queued
                     self.store.update(job.id, status="cancelled", error="the sequence edit did not go through")
                 raise
+            for shot in dropped:  # a swapped clip and its stills go with their last use
+                if self.ai_edited(shot.get("clip")):
+                    self._free(Path(shot[key]).name for key in ("clip", "first", "last") if shot.get(key))
         for job in new_jobs:
             self._queue.put(job.id)
         if not new_jobs:  # only removed an end shot: every take is reused, the video just joins again
@@ -826,19 +832,28 @@ class Engine:
         return done
 
     def purge_trash(self, everything: bool = False) -> dict[str, int]:
-        """Remove what the trash has held for TRASH_DAYS (or all of it). Uploads stay: other takes share them.
+        """Remove what the trash has held for TRASH_DAYS (or all of it). Uploads stay: other takes share them. A swapped
+        clip and its stills are the exception: they go with their last use.
         What the worker is still writing, or a sequence in the trash still joins, waits for the next purge."""
         cutoff = time.time() - TRASH_DAYS * 86400
         due = lambda r: everything or r.deleted_at < cutoff  # noqa: E731
         removed, kept = 0, 0
         with self._seq_lock:
             gone: set[str] = set()
+            freed: set[str] = set()  # swapped clips and their stills, to delete once every record due is gone
+
+            def free(clip: str | None, *stills: str | None) -> None:
+                if self.ai_edited(clip):
+                    freed.update(Path(p).name for p in (clip, *stills) if p)
+
             for seq in self.store.list_sequences(limit=-1, trashed=True):
                 if not due(seq):
                     continue
                 if seq.id not in self._writing and self._remove_files(seq.id):
                     self.store.remove(seq.id)
                     gone.add(seq.id)
+                    for shot in seq.shots:
+                        free(shot.get("clip"), shot.get("first"), shot.get("last"))
                     removed += 1
                 else:
                     kept += 1
@@ -849,6 +864,8 @@ class Engine:
                     continue
                 if job.id not in held and job.id not in self._writing and self._remove_files(job.id):
                     self.store.remove(job.id)
+                    for side in ("a", "b"):
+                        free(job.params.get(f"clip_{side}"), job.params.get(f"image_{side}"))
                     removed += 1
                 else:
                     kept += 1
@@ -856,6 +873,7 @@ class Engine:
                 if job.extra.get("sequence_id") in gone:
                     self.store.update(job.id, extra={k: v for k, v in job.extra.items()
                                                      if k not in ("sequence_id", "segment")})
+            self._free(freed | self._held)  # and what an earlier purge found open
         return {"removed": removed, "kept": kept}
 
     # -- shots ----------------------------------------------------------------------------------
@@ -1324,7 +1342,8 @@ class Engine:
         """With `_seq_lock` held. The record goes last: a file that is open (Windows) can be deleted on a second try."""
         if item.video:
             (self.settings.outputs_dir / "swaps" / item.video).unlink(missing_ok=True)
-        self._forget_upload(item.identity, item.id)
+        for name in (item.identity, *item.used):
+            self._forget_upload(name, item.id)
         self.store.remove_swap(item.id)
 
     def _forget_upload(self, name: str, but: str = "") -> None:
@@ -1332,7 +1351,41 @@ class Engine:
         Uploads are shared by content."""
         drafts = (d for d in (self.settings.data_dir / "remakes").glob("r*/remake.json") if d.parent.name != but)
         if not self.store.mentions(name, but) and not any(name in d.read_text(encoding="utf-8") for d in drafts):
-            (self.settings.uploads_dir / name).unlink(missing_ok=True)
+            path = self.settings.uploads_dir / name
+            path.unlink(missing_ok=True)
+            if path.suffix == ".mp4":
+                path.with_suffix(".swapped").unlink(missing_ok=True)
+
+    def _free(self, names: Iterable[str]) -> None:
+        """With `_seq_lock` held: `_forget_upload` each. One that is open elsewhere (Windows) is tried again by the
+        next purge, until Seam restarts. Only what a record has let go of is ever looked at: a marked clip no record
+        names yet is waiting in a form."""
+        for name in names:
+            try:
+                self._forget_upload(name)
+                self._held.discard(name)
+            except OSError:
+                self._held.add(name)
+
+    def used_swap(self, swap_id: str, names: list[str]) -> None:
+        """A swap's video was copied into the uploads: `names` are the clip, then its first and last frames."""
+        with self._seq_lock:
+            item = self.store.get_swap(swap_id)
+            if item is None:  # deleted while it was being copied
+                for name in names:
+                    self._forget_upload(name)
+                raise KeyError(swap_id)
+            self.mark_ai_edited(names[0])
+            self.store.update_swap(swap_id, used=sorted({*item.used, *names}))
+
+    def mark_ai_edited(self, clip: str) -> None:
+        """A file beside the clip, so a sequence that uses it still says so after the swap and remake are deleted."""
+        (self.settings.uploads_dir / clip).with_suffix(".swapped").touch()
+
+    @staticmethod
+    def ai_edited(clip: str | None) -> bool:
+        """`clip`: a clip's path, as records hold it."""
+        return bool(clip) and Path(clip).with_suffix(".swapped").is_file()
 
     def forget_upload(self, name: str) -> None:
         """Delete an upload nothing uses, such as the photo of a swap that was refused."""
@@ -1419,7 +1472,9 @@ class Engine:
                 rec = (receipt.build_receipt(job, self.spec(self.model_for(TransitionRequest(**job.params))),
                                              self.settings.outputs_dir) if job and job.status == "succeeded" else None)
                 parts.append({"segment": i + 1, "job_id": seq.segments[i], "receipt": rec})
-        return {"seam_sequence": 1, "id": seq.id, "output": seq.output, "canvas": [seq.width, seq.height],
+        swapped = [str(i + 1) for i, shot in enumerate(seq.shots) if self.ai_edited(shot.get("clip"))]
+        note = {"ai_edited": f"AI-edited: person replaced in shots {', '.join(swapped)}"} if swapped else {}
+        return {**note, "seam_sequence": 1, "id": seq.id, "output": seq.output, "canvas": [seq.width, seq.height],
                 "join": "hard cuts, every frame kept; parts scaled to cover the canvas and centre-cropped; "
                         "an image next to a cut shows for its seconds",
                 "parts": parts}

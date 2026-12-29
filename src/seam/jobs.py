@@ -135,6 +135,7 @@ class SwapRecord:
     video: str | None = None
     notes: list[str] = field(default_factory=list)
     progress: float = 0.0
+    used: list[str] = field(default_factory=list)  # uploads copied from the video, for a sequence
 
     def public(self) -> dict[str, Any]:
         return asdict(self)

@@ -60,7 +60,33 @@ export type RemakeOut = {
   footage: boolean
   beats: RemakeBeat[]
   notes: string[]
+  /** footage remakes only: the video's own shots (from 1), each with whether its person can be swapped */
+  shots?: { shot: number; start: number; end: number; swappable: boolean; why: string | null; url?: string }[]
+  /** with `shots`: per swap quality, the part of the frame the model sees, [x, y, w, h] in the source's pixels */
+  seen?: Record<string, [number, number, number, number]>
 }
+
+/** The person of one shot of a remake, replaced; `point` is in the source video's pixels. */
+export type Swap = {
+  id: string
+  remake_id: string
+  shot: number
+  identity: string
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted'
+  seed: number
+  tier: string
+  prompt: string
+  point: [number, number] | null
+  recover: boolean
+  error: string | null
+  notes: string[]
+  progress: number
+  url: string | null
+  created_at: number
+  updated_at: number
+}
+export type SwapLicenses = { accepted: boolean; items: { name: string; url: string; note: string }[] }
+export type SwapList = { swaps: Swap[]; unavailable: string | null; licenses: SwapLicenses }
 
 export type SequenceStatus = 'running' | 'assembling' | 'succeeded' | 'failed' | 'cancelled'
 
@@ -337,6 +363,18 @@ export const api = {
     body.append('file', file)
     return call<RemakeOut>(`/api/remakes?footage=${footage}`, { method: 'POST', body })
   },
+  getRemake: (id: string) => call<RemakeOut>(`/api/remakes/${id}`),
+  deleteRemake: (id: string) => call<void>(`/api/remakes/${id}`, { method: 'DELETE' }),
+  /** Takes back an upload nothing uses; one in use stays. */
+  deleteUpload: (id: string) => call<void>(`/api/uploads/${id}`, { method: 'DELETE' }),
+  swaps: (remakeId?: string) => call<SwapList>(`/api/swaps${remakeId ? `?remake_id=${remakeId}` : ''}`),
+  acceptSwapLicenses: () =>
+    call<SwapLicenses>('/api/swaps/licenses', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ accept: true }) }),
+  createSwap: (body: { remake_id: string; shot: number; identity: string; consent: boolean; prompt: string; point: [number, number] | null; recover: boolean; tier: string }) =>
+    call<Swap>('/api/swaps', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+  cancelSwap: (id: string) => call<Swap>(`/api/swaps/${id}/cancel`, { method: 'POST' }),
+  /** A finished swap's video as a clip upload (a copy), so it can be a shot of a sequence. */
+  useSwap: (id: string) => call<Upload>(`/api/swaps/${id}/use`, { method: 'POST' }),
 }
 
 /** How a take was made (JSON) and the same take as a ComfyUI workflow bundle (zip). */
@@ -344,7 +382,7 @@ export const receiptUrl = (id: string) => `/api/jobs/${id}/receipt`
 export const comfyBundleUrl = (id: string) => `/api/jobs/${id}/comfyui.zip`
 export const sequenceReceiptUrl = (id: string) => `/api/sequences/${id}/receipt`
 
-type Listeners = { job?: (job: Job) => void; sequence?: (seq: Sequence) => void; shot?: (shot: GeneratedShot) => void; download?: (d: DownloadState) => void; open?: () => void }
+type Listeners = { job?: (job: Job) => void; sequence?: (seq: Sequence) => void; shot?: (shot: GeneratedShot) => void; download?: (d: DownloadState) => void; swap?: (s: Swap) => void; open?: () => void }
 
 /** Live job and sequence updates over server-sent events; `open` fires on connect and on every reconnect (updates
  *  sent while disconnected are lost, so fetch the current state then). Returns an unsubscribe function. */
@@ -355,6 +393,7 @@ export function subscribe(on: Listeners): () => void {
   if (on.shot) es.addEventListener('shot', (e) => on.shot!(JSON.parse((e as MessageEvent).data) as GeneratedShot))
   if (on.sequence) es.addEventListener('sequence', (e) => on.sequence!(JSON.parse((e as MessageEvent).data) as Sequence))
   if (on.download) es.addEventListener('download', (e) => on.download!(JSON.parse((e as MessageEvent).data) as DownloadState))
+  if (on.swap) es.addEventListener('swap', (e) => on.swap!(JSON.parse((e as MessageEvent).data) as Swap))
   return () => es.close()
 }
 

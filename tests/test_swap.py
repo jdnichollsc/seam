@@ -109,3 +109,18 @@ def test_a_click_is_mapped_through_the_centre_crop():
     assert swap.prepared_point(360, 640, 720, 1280, "768") == (368, 672)  # the centre stays the centre
     with pytest.raises(ValueError, match="outside"):
         swap.prepared_point(2, 640, 720, 1280, "768")  # in the cropped-away strip
+    x0, y0, w, h = swap.seen_area(3840, 2160, *swap.canvas("480", 3840, 2160))
+    cw, ch = swap.canvas("480", 3840, 2160)
+    assert swap.prepared_point(x0 + w - 1, y0 + h - 1, 3840, 2160, "480") == (cw - 1, ch - 1)  # the last pixel seen
+
+
+SEEN = {(1920, 1080): {"480": [0, 10, 1920, 1060], "768": [0, 14, 1920, 1052]},  # top and bottom cut away
+        (720, 1280): {"480": [7, 0, 706, 1280], "768": [10, 0, 700, 1280]}}  # the sides
+
+
+@pytest.mark.parametrize("width, height", [(1920, 1080), (720, 1280)])
+def test_a_remake_says_what_the_model_sees_at_each_quality(width: int, height: int):
+    from seam import server
+    seen = server._seen({"source": {"width": width, "height": height}, "shots": []})["seen"]
+    assert seen == SEEN[width, height]
+    assert server._seen({"source": {"width": width, "height": height}}) == {}  # stills: nothing to swap

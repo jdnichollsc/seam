@@ -256,6 +256,13 @@ def test_a_shot_is_swapped_and_put_back_in_its_place(seam, reel: Path, tmp_path:
     assert not (e.settings.uploads_dir / body["identity"]).exists()  # and the photo
 
 
+def test_a_remake_says_what_the_model_sees_when_made_and_when_read_again(seam, reel: Path):
+    c, _, _ = seam
+    made = _remake(c, reel)
+    assert made["seen"] == {tier: [0, 0, 320, 192] for tier in swap.TIERS}  # already a size the pack takes
+    assert c.get(f"/api/remakes/{made['id']}").json()["seen"] == made["seen"]
+
+
 def test_the_photo_goes_with_its_last_use(seam, reel: Path, tmp_path: Path):
     c, e, _ = seam
     made, photo = _remake(c, reel), _photo(c, tmp_path)
@@ -273,6 +280,134 @@ def test_the_photo_goes_with_its_last_use(seam, reel: Path, tmp_path: Path):
     e._worker = type("T", (), {"start": lambda self: None})()
     e.start()
     assert not left.exists()  # what a server stopped mid-swap leaves behind
+
+
+def test_a_swapped_clip_is_an_upload_that_a_sequence_keeps_and_its_receipt_names(seam, reel: Path, tmp_path: Path):
+    c, e, _ = seam
+    made, photo = _remake(c, reel), _photo(c, tmp_path)
+    item = e.create_swap(made["id"], 2, photo)
+    assert c.post(f"/api/swaps/{item.id}/use").status_code == 409  # not finished
+    assert c.post("/api/swaps/w00000000000/use").status_code == 404
+    _run(e)
+    up = c.post(f"/api/swaps/{item.id}/use").json()
+    assert set(up) == set(made["beats"][1]["shot"])  # what an uploaded clip answers
+    uploads = e.settings.uploads_dir
+    assert up["clip"] != made["beats"][1]["shot"]["clip"]
+    first = made["beats"][0]["shot"]
+    seq = e.store.create_sequence(
+        [{"first": str(uploads / s["first"]), "last": str(uploads / s["last"]), "clip": str(uploads / s["clip"])}
+         for s in (first, up)], [None], 320, 192)
+    assert c.delete(f"/api/remakes/{made['id']}").status_code == 204
+    assert all((uploads / up[k]).is_file() for k in ("clip", "first", "last"))
+    assert e.sequence_receipt(seq.id)["ai_edited"] == "AI-edited: person replaced in shots 2"
+    plain = e.store.create_sequence(seq.shots[:1] * 2, [None], 320, 192)
+    assert "ai_edited" not in e.sequence_receipt(plain.id)
+
+
+def test_a_swapped_clip_goes_when_the_trash_takes_its_last_use(seam, reel: Path, tmp_path: Path):
+    c, e, _ = seam
+    made = _remake(c, reel)
+    item = e.create_swap(made["id"], 2, _photo(c, tmp_path))
+    _run(e)
+    up = c.post(f"/api/swaps/{item.id}/use").json()
+    uploads = e.settings.uploads_dir
+    mine = [uploads / up[k] for k in ("clip", "first", "last")]
+    mine.append(mine[0].with_suffix(".swapped"))
+    shots = [{"first": str(uploads / s["first"]), "last": str(uploads / s["last"]), "clip": str(uploads / s["clip"])}
+             for s in (made["beats"][0]["shot"], up)]
+    seqs = [e.store.create_sequence(shots, [None], 320, 192) for _ in range(2)]
+    take = e.store.create({"clip_a": str(mine[0]), "image_a": str(mine[2])})
+    e.store.update(take.id, status="succeeded")
+    assert c.delete(f"/api/remakes/{made['id']}").status_code == 204
+    for seq in seqs:
+        assert all(p.is_file() for p in mine)  # a sequence still uses it
+        e.store.update_sequence(seq.id, status="succeeded")
+        e.trash_sequence(seq.id)
+        e.purge_trash(everything=True)
+    assert all(p.is_file() for p in (mine[0], mine[2], mine[3]))  # and then a take does
+    e.trash_job(take.id)
+    e.purge_trash(everything=True)
+    assert not mine[0].exists() and not mine[2].exists() and not mine[3].exists()
+    assert all((uploads / made["beats"][0]["shot"][k]).is_file() for k in ("clip", "first", "last"))  # not swapped: stays
+
+
+def _used_in_a_sequence(c: TestClient, e: Engine, reel: Path, tmp_path: Path):
+    """A three-shot sequence of cuts with a swapped clip in the middle, its remake deleted: (sequence, the swapped
+    clip, its two stills and its marker, the files of the plain shot)."""
+    made = _remake(c, reel)
+    item = e.create_swap(made["id"], 2, _photo(c, tmp_path))
+    _run(e)
+    up = c.post(f"/api/swaps/{item.id}/use").json()
+    uploads = e.settings.uploads_dir
+    mine = [uploads / up[k] for k in ("clip", "first", "last")]
+    mine.append(mine[0].with_suffix(".swapped"))
+    plain = made["beats"][0]["shot"]
+    shots = [{"first": str(uploads / s["first"]), "last": str(uploads / s["last"]), "clip": str(uploads / s["clip"])}
+             for s in (plain, up, plain)]
+    seq = e.store.create_sequence(shots, [None, None], 320, 192)
+    e.store.update_sequence(seq.id, status="succeeded")
+    assert c.delete(f"/api/remakes/{made['id']}").status_code == 204 and all(p.is_file() for p in mine)
+    return seq, mine, [uploads / plain[k] for k in ("clip", "first", "last")]
+
+
+def test_a_swapped_shot_taken_out_of_a_sequence_leaves_no_files(seam, reel: Path, tmp_path: Path):
+    c, e, _ = seam
+    seq, mine, plain = _used_in_a_sequence(c, e, reel, tmp_path)
+    e.edit_sequence(seq.id, [0, 2])
+    assert not any(p.exists() for p in mine) and all(p.is_file() for p in plain)
+
+
+def test_a_swapped_clip_that_is_open_waits_for_the_next_purge(seam, reel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    c, e, _ = seam
+    seq, mine, _ = _used_in_a_sequence(c, e, reel, tmp_path)
+    e.trash_sequence(seq.id)
+    forget, tried = e._forget_upload, []
+
+    def held(name: str, but: str = "") -> None:  # as Windows answers for a file a player still has open
+        if name == mine[0].name and not tried:
+            tried.append(name)
+            raise PermissionError(name)
+        forget(name, but)
+
+    monkeypatch.setattr(e, "_forget_upload", held)
+    assert e.purge_trash(everything=True) == {"removed": 1, "kept": 0}  # the purge itself went through
+    assert mine[0].is_file() and mine[3].is_file()
+    assert e.purge_trash(everything=True) == {"removed": 0, "kept": 0}
+    assert not any(p.exists() for p in mine)
+
+
+def test_a_marked_clip_waiting_in_a_form_survives_the_trash(seam):
+    """Found in review: a take made from a swapped clip, used as a shot, is a marked copy no record names until the
+    sequence is made. Reading the trash deleted it."""
+    c, e, _ = seam
+    clip = e.settings.uploads_dir / "0123456789abcdef.mp4"
+    clip.write_bytes(b"clip")
+    e.mark_ai_edited(clip.name)
+    assert c.get("/api/trash").status_code == 200 and c.delete("/api/trash").status_code == 200
+    assert clip.is_file() and clip.with_suffix(".swapped").is_file()
+
+
+def test_a_copy_no_sequence_uses_goes_with_the_remake(seam, reel: Path, tmp_path: Path):
+    c, e, _ = seam
+    made = _remake(c, reel)
+    item = e.create_swap(made["id"], 2, _photo(c, tmp_path))
+    _run(e)
+    up = c.post(f"/api/swaps/{item.id}/use").json()
+    assert c.delete(f"/api/uploads/{up['id']}").status_code == 204 and (e.settings.uploads_dir / up["id"]).is_file()
+    assert c.delete(f"/api/remakes/{made['id']}").status_code == 204
+    assert not any((e.settings.uploads_dir / up[k]).exists() for k in ("clip", "first", "last"))
+
+
+def test_a_deleted_clip_leaves_no_marker(seam, reel: Path, tmp_path: Path):
+    c, e, _ = seam
+    made, photo = _remake(c, reel), _photo(c, tmp_path)
+    items = [e.create_swap(made["id"], shot, photo) for shot in (1, 2)]
+    for item in items:
+        _run(e)
+        assert c.post(f"/api/swaps/{item.id}/use").status_code == 200
+    assert list(e.settings.uploads_dir.glob("*.swapped"))
+    assert c.delete(f"/api/remakes/{made['id']}").status_code == 204
+    assert list(e.settings.uploads_dir.iterdir()) == []
 
 
 def test_deleting_a_remake_takes_its_footage_but_not_what_a_sequence_uses(seam, reel: Path):
