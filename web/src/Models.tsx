@@ -6,6 +6,7 @@ const FEATURES: [string, string][] = [
   ['transitions', 'Transitions'],
   ['shots', 'Generate shot'],
   ['orbit', '360° orbit'],
+  ['swap', 'Person swap'],
 ]
 const STATE: Record<string, string> = {
   ready: 'Ready',
@@ -174,7 +175,8 @@ export function ModelsDialog({ onClose, onReady }: { onClose: () => void; onRead
                         </button>
                       )}
                     </div>
-                    {m.local.state === 'needs_nodes' && <p className="get-note">{m.local.reason}</p>}
+                    {(m.local.state === 'needs_nodes' || (feature === 'swap' && m.local.state === 'missing' && m.local.reason))
+                      && <p className="get-note">{m.local.reason}</p>}
                     {m.local.state === 'missing' && !set && <p className="get-note">Install it in ComfyUI yourself.</p>}
                     {open === m.id && set && <GetSet set={set} state={state} onChanged={load} />}
                   </li>

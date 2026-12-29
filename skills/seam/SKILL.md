@@ -86,6 +86,7 @@ separate transitions: shot 1 → shot 2 → … with one transition at each hand
    photo, consent, …)` for each entry of `source_shots` with `swappable: true`, and `get_swap` until it finishes; its
    `file` takes that shot's place in `create_sequence`. A shot must be 1-10 s with no cut or gradual change inside
    (`why` says so). Ask the user whether the person in the photo agreed, and pass `consent=True` only on their yes.
+   The first swap returns the model `licenses` instead: show them and pass `accept_licenses=True` only on their yes.
    Local GPU only, minutes per shot. Tell the user every line of `notes`.
 4. Judge **each segment** with `preview_job(take id)` exactly like a single transition (row 2, the middle), then the
    whole arc with `preview_sequence` (hand-offs: does each take land on the shot the next one leaves from?).

@@ -1,7 +1,7 @@
 """Download the open-weights models Seam needs into a ComfyUI models folder.
 
 With no --only, the default sets: l25 (LTX-2.5, the shot reader and the chat, ~44 GB) and shot (Z-Image-Turbo,
-~21 GB). Every other set is optional and needs --only: l23, wan22, shot_klein, shot_juggernaut, orbit. Resumable;
+~21 GB). Every other set is optional and needs --only: l23, wan22, shot_klein, shot_juggernaut, orbit, swap. Resumable;
 every file is checked against its expected byte size before it is moved into place. Read each set's licenses first
 (listed below and in the app's Models panel).
 
@@ -37,7 +37,7 @@ def main() -> int:
     tok = token()
     for key in args.only or [k for k, s in SETS.items() if s.default]:
         s = SETS[key]
-        print(f"{s.label}: " + "; ".join(f"{lic.name} ({lic.url})" for lic in s.licenses))
+        print(f"{s.label}: " + "; ".join(f"{lic.name} ({lic.url})" + (f": {lic.note}" if lic.note else "") for lic in s.licenses))
         for f in s.files:
             if present(root, f):
                 print(f"  ok      {f.folder}/{f.name}")

@@ -94,3 +94,53 @@ def test_doctor_reports_an_unreachable_comfyui_once(monkeypatch, tmp_path: Path,
     assert _run(monkeypatch, tmp_path, set(), get=lambda url: None) == 1
     out = capsys.readouterr().out
     assert out.count("FAIL ComfyUI reachable") == 1 and "download_models" not in out
+
+
+def test_doctor_reports_the_person_swap_and_never_fails_on_it(monkeypatch, tmp_path: Path, capsys) -> None:
+    monkeypatch.delenv("SEAM_COMFYUI_URL", raising=False)
+    fake = _fake_comfy(_files("l25", "describe"))
+    no_pack = lambda url: {} if "/H3CharacterSwap" in url else fake(url)  # noqa: E731
+    assert _run(monkeypatch, tmp_path, set(), get=no_pack) == 0  # no swap nodes, no swap files
+    out = capsys.readouterr().out
+    assert "COMFY_BASE_URL=" in out and "SEAM_COMFYUI_URL=http://127.0.0.1:8188" in out
+    assert "h3_character_swap nodes" in out and "seam_swap_*, in its input and output folders" in out
+    assert "swap model files not installed" in out and "h3_character_swap_v1.5.safetensors" in out
+    assert "download_models.py --models-dir <ComfyUI>/models --only swap" in out
+
+
+def test_doctor_reads_a_swap_node_whose_name_has_a_space(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """Found in review: `Video Slice` made a URL Python refuses, that was read as no answer, and the swap was never
+    checked. Read over HTTP here: a replaced `_get` cannot see it."""
+    import http.server
+    import json
+    import threading
+    import urllib.parse
+
+    from seam import doctor
+
+    asked: list[str] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            cls = urllib.parse.unquote(self.path.rsplit("/", 1)[-1])
+            asked.append(cls)
+            body = json.dumps({cls: {"input": {"required": {}}, "output": [], "output_name": []}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("SEAM_COMFYUI_URL", f"http://127.0.0.1:{server.server_port}")
+        doctor._check_swap(doctor.get_settings())
+    finally:
+        server.shutdown()
+        server.server_close()
+    out = capsys.readouterr().out
+    assert "Video Slice" in asked and "no answer" not in out and "info swap nodes:" in out, out

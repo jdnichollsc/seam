@@ -73,6 +73,7 @@ def main(argv: list[str] | None = None) -> int:
     sw.add_argument("identity", type=Path, help="a photo of the new person")
     sw.add_argument("--shot", type=int, required=True, help="which shot, from 1 (see `shots` in the remake)")
     sw.add_argument("--consent", action="store_true", help="you have the consent of the person in the photo (required)")
+    sw.add_argument("--accept-licenses", action="store_true", help="you have read and accept the swap models' licenses (asked once)")
     sw.add_argument("--point", metavar="X,Y", help="the person to replace, in the video's pixels on the shot's first frame (default: the largest)")
     sw.add_argument("--one-person", action="store_true", help="only one person in this shot: find them again where tracking loses them")
     sw.add_argument("--prompt", default="", help="the new person's look, in words")
@@ -256,6 +257,19 @@ def _swap(args: argparse.Namespace) -> int:
             raise SystemExit(f"{r.status_code}: {r.json().get('detail', r.text) if r.content else ''}")
         return r.json()
 
+    licenses = call("GET", "/api/swaps")["licenses"]
+    if not licenses["accepted"]:
+        for lic in licenses["items"]:
+            print(f"{lic['name']}: {lic['url']}" + (f"\n  {lic['note']}" if lic["note"] else ""))
+        if not args.accept_licenses:
+            raise SystemExit("read them, then add --accept-licenses (asked once)")
+        call("POST", "/api/swaps/licenses", json={"accept": True})
+    if args.out.is_dir():
+        raise SystemExit(f"-o is a folder; give a file name: {args.out}")
+    try:
+        args.out.parent.mkdir(parents=True, exist_ok=True)  # found now, not after minutes of rendering
+    except OSError as e:
+        raise SystemExit(f"can't write to {args.out.parent}: {e}") from None
     with args.identity.open("rb") as fh:
         photo = call("POST", "/api/uploads", files={"file": (args.identity.name, fh, "image/png")})
     try:
@@ -272,7 +286,10 @@ def _swap(args: argparse.Namespace) -> int:
     if item["status"] != "succeeded":
         print(f"{item['status']}: {item.get('error')}", file=sys.stderr)
         return 1
-    args.out.write_bytes(http.get(item["url"]).content)
+    got = http.get(item["url"])
+    if got.status_code != 200:  # never an error page saved as the clip
+        raise SystemExit(f"the swap finished but its clip could not be fetched ({got.status_code}): {base}{item['url']}")
+    args.out.write_bytes(got.content)
     print(json.dumps({"out": str(args.out), "id": item["id"], "seed": item["seed"], "notes": item["notes"]}, indent=1))
     return 0
 

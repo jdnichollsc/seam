@@ -8,6 +8,7 @@ import os
 import subprocess
 import threading
 import time
+import types
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -16,9 +17,10 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from seam import backend as backends, cuts, doctor, media, models as model_status, remake, server, swap, swaprun
+from seam import backend as backends, cuts, doctor, downloads, media, models as model_status, remake, server, swap, swaprun
 from seam import swapframes as sf
 from seam.config import Settings
+from seam.doctor import model_files
 from seam.engine import SWAP, Engine
 from seam.jobs import JobStore
 
@@ -92,11 +94,16 @@ def seam(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.delenv(name, raising=False)
     s = replace(Settings(), data_dir=tmp_path / "data")
     s.ensure_dirs()
+    downloads.record_acceptance(s.data_dir, downloads.SETS["swap"])  # the licenses were accepted once
     (tmp_path / "comfy").mkdir()
     comfy = Comfy(tmp_path / "comfy")
     e = Engine(s, JobStore(s.db_path), client=comfy)
     monkeypatch.setattr(server, "engine", e)
     monkeypatch.setattr(server, "settings", s)
+    for name, folder in (("outputs", s.outputs_dir), ("uploads", s.uploads_dir)):  # mounted at import, on the real folders
+        files = next(r.app for r in server.app.routes if getattr(r, "name", "") == name)
+        monkeypatch.setattr(files, "directory", folder)
+        monkeypatch.setattr(files, "all_directories", [folder])
     monkeypatch.setattr(model_status, "object_info", lambda _s, _b, refresh=False: None)
     return TestClient(server.app, base_url="http://127.0.0.1:7860"), e, comfy
 
@@ -174,10 +181,35 @@ def test_only_on_this_computer(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
 
 
 def test_missing_nodes_name_the_pack():
-    have = {n["class_type"]: {} for n in swap.load_graph().values()}
+    have = {n["class_type"]: {} for n in swaprun.sent_graph().values()}
     assert swaprun.missing_nodes(have) is None
     assert swap.PACK_REPO in swaprun.missing_nodes({k: v for k, v in have.items() if not k.startswith("H3")})
     assert "SAM3_Detect" in swaprun.missing_nodes({k: v for k, v in have.items() if k != "SAM3_Detect"})
+    assert "MaskToImage" in swaprun.missing_nodes({k: v for k, v in have.items() if k != "MaskToImage"})  # one `fill` adds
+
+
+def test_a_node_that_does_not_take_what_is_sent():
+    have = {n["class_type"]: {} for n in swaprun.sent_graph().values()}
+    old = {**have, "H3CharacterSwapPrepareVideo": {"input": {"required": {"resolution": [["1080"], {}]}}}}
+    assert "does not take resolution '768'" in swaprun.missing_nodes(old) and swap.PACK_COMMIT[:7] in swaprun.missing_nodes(old)
+    multi = {**have, "SelectCLIPDevice": {"input": {"required": {"device": ["COMBO", {"options": ["cpu", "gpu:0"]}]}}}}
+    assert "does not take device 'default'" in swaprun.missing_nodes(multi)
+
+
+def test_a_mask_socket_of_another_type():
+    have = _node_list()
+    assert swaprun.missing_nodes(have) is None
+    other = {**have, "H3CharacterSwapExpandMask": {**have["H3CharacterSwapExpandMask"], "output": ["IMAGE", "IMAGE"]}}
+    why = swaprun.missing_nodes(other)
+    assert "H3CharacterSwapExpandMask node gives IMAGE" in why and "version differs" in why and swap.PACK_COMMIT[:7] in why
+    old = {**have, "MaskToImage": {**have["MaskToImage"], "output": ["LATENT"]}}
+    assert "MaskToImage node gives LATENT" in swaprun.missing_nodes(old) and "Update ComfyUI" in swaprun.missing_nodes(old)
+    gone = {**have, "MaskToImage": {**have["MaskToImage"], "output": []}}  # a list is an answer: the socket is not there
+    assert "MaskToImage node has no output 0" in swaprun.missing_nodes(gone)
+    assert "H3CharacterSwapExpandMask node has no output" in swaprun.missing_nodes(
+        {**have, "H3CharacterSwapExpandMask": {**have["H3CharacterSwapExpandMask"], "output": []}})
+    assert swaprun.missing_nodes({cls: {} for cls in have}) is None  # no socket data: not checked
+    assert swaprun.missing_nodes({**other, "MaskToImage": {}}) is None  # nor with one end unknown
 
 
 # -- the clip that is sent -----------------------------------------------------------------------
@@ -441,12 +473,26 @@ def test_no_swap_starts_in_a_remake_being_deleted(seam, reel: Path, tmp_path: Pa
 def test_nodes_installed_a_moment_ago_are_seen(seam, reel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     c, e, _ = seam
     made, photo = _remake(c, reel), _photo(c, tmp_path)
-    have = {n["class_type"]: {} for n in swap.load_graph().values()}
+    have = {n["class_type"]: {} for n in swaprun.sent_graph().values()}
     monkeypatch.setattr(model_status, "object_info", lambda _s, _b, refresh=False: have if refresh else {"KSampler": {}})
     assert e.create_swap(made["id"], 1, photo).status == "queued"
     assert c.get("/api/swaps").json()["unavailable"] is None
     monkeypatch.setattr(model_status, "object_info", lambda _s, _b, refresh=False: {"KSampler": {}})
     assert "h3_character_swap" in c.get("/api/swaps").json()["unavailable"]  # still missing when asked again
+
+
+@pytest.mark.parametrize(("offered", "asked", "status"), [("768", "480", 409), ("480", "480", 201), ("480", "768", 409)])
+def test_readiness_checks_the_quality_asked_for(seam, reel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                offered: str, asked: str, status: int):
+    c, e, _ = seam
+    made, photo = _remake(c, reel), _photo(c, tmp_path)
+    info = _node_list()
+    info["H3CharacterSwapPrepareVideo"]["input"]["required"]["resolution"] = [[offered], {}]
+    monkeypatch.setattr(model_status, "object_info", lambda _s, _b, refresh=False: info)
+    r = c.post("/api/swaps", json={"remake_id": made["id"], "shot": 1, "identity": photo, "consent": True, "tier": asked})
+    assert r.status_code == status, r.text
+    if status == 409:
+        assert f"does not take resolution '{asked}'" in r.json()["detail"] and e.store.list_swaps() == []
 
 
 def test_a_shot_after_the_sound_ends(seam, tmp_path: Path):
@@ -564,3 +610,111 @@ def test_refused_in_words_on_cloud(seam, reel: Path, tmp_path: Path, monkeypatch
     monkeypatch.setattr(backends, "current", lambda _s: (backends.CLOUD, "test"))
     r = c.post("/api/swaps", json={"remake_id": made["id"], "shot": 1, "identity": photo, "consent": True})
     assert r.status_code == 409 and "never on Comfy Cloud" in r.json()["detail"] and e.store.list_swaps() == []
+
+
+# -- licenses and readiness ----------------------------------------------------------------------
+def test_the_first_swap_needs_the_licenses_accepted(seam, reel: Path, tmp_path: Path):
+    c, e, _ = seam
+    made, photo = _remake(c, reel), _photo(c, tmp_path)
+    (e.settings.data_dir / "licenses.json").unlink()  # the weights came another way
+    offered = c.get("/api/swaps").json()["licenses"]
+    assert offered["accepted"] is False
+    assert [x["name"] for x in offered["items"]] == ["MiniMax H3 Community License", "SAM License", "MiniMax H3 Community License (Turbo LoRA)"]
+    assert all(x["url"].startswith("https://huggingface.co/") and "note" in x for x in offered["items"])
+    body = {"remake_id": made["id"], "shot": 1, "identity": photo, "consent": True}
+    r = c.post("/api/swaps", json=body)
+    assert r.status_code == 409 and "licenses" in r.json()["detail"] and e.store.list_swaps() == []
+    assert c.post("/api/swaps/licenses", json={"accept": False}).status_code == 422
+    assert c.post("/api/swaps/licenses", json={}).status_code == 422
+    assert c.get("/api/swaps").json()["licenses"]["accepted"] is False
+    assert c.post("/api/swaps/licenses", json={"accept": True}).json() == {**offered, "accepted": True}
+    assert c.get("/api/swaps").json()["licenses"]["accepted"] is True
+    assert c.post("/api/swaps", json=body).status_code == 201
+    assert downloads.acceptances(e.settings.data_dir)[-1]["set"] == "swap"  # where a download records it too
+
+
+def test_the_cli_stops_at_the_licenses(seam, reel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys):
+    import httpx
+
+    from seam import cli
+
+    c, e, _ = seam
+    made = _remake(c, reel)
+    _photo(c, tmp_path)  # leaves face.png
+    (e.settings.data_dir / "licenses.json").unlink()
+    monkeypatch.setattr(httpx, "Client", lambda **_: c)
+    # cli's own name only: on Linux, waiting for ffmpeg calls time.sleep too
+    monkeypatch.setattr(cli, "time", types.SimpleNamespace(sleep=lambda _: _run(e)))
+    argv = ["swap", made["id"], str(tmp_path / "face.png"), "--shot", "1", "--consent", "-o", str(tmp_path / "new" / "out.mp4")]
+    with pytest.raises(SystemExit, match="--accept-licenses"):
+        cli.main(argv)
+    out = capsys.readouterr().out
+    assert "SAM License: https://" in out and "excludes the US" in out and e.store.list_swaps() == []
+    assert cli.main([*argv, "--accept-licenses"]) == 0
+    assert media.probe(tmp_path / "new" / "out.mp4").width == 320  # the clip itself, not an error page saved as .mp4
+    assert downloads.swap_licenses(e.settings.data_dir)["accepted"]
+    done = len(e.store.list_swaps())
+    with pytest.raises(SystemExit, match="is a folder"):  # found before anything is sent or rendered
+        cli.main([*argv[:-1], str(tmp_path)])
+    assert len(e.store.list_swaps()) == done
+    monkeypatch.setattr(c, "get", lambda url, **kw: httpx.Response(404))  # only the download: the calls go through request
+    with pytest.raises(SystemExit, match="could not be fetched"):
+        cli.main([*argv[:-1], str(tmp_path / "lost.mp4")])
+    assert not (tmp_path / "lost.mp4").exists()
+
+
+def test_mcp_returns_the_licenses_until_the_user_says_yes(monkeypatch: pytest.MonkeyPatch):
+    import asyncio
+
+    from seam import mcp_server
+
+    calls: list[tuple[str, str]] = []
+
+    async def req(method: str, path: str, **kw):
+        calls.append((method, path))
+        if (method, path) == ("GET", "/api/swaps"):
+            return {"licenses": {"accepted": False, "items": [{"name": "SAM License", "url": "u", "note": ""}]}}
+        return {"id": "w1"}
+
+    async def upload(path: str, role: str):
+        calls.append(("UPLOAD", path))
+        return {"id": "p.png"}
+
+    monkeypatch.setattr(mcp_server, "_req", req)
+    monkeypatch.setattr(mcp_server, "_upload", upload)
+    out = asyncio.run(mcp_server.swap_person("r1", 1, "face.png", True))
+    assert out["queued"] is False and out["licenses"][0]["name"] == "SAM License" and "accept_licenses=True" in out["next"]
+    assert calls == [("GET", "/api/swaps")]  # the photo stayed where it was
+    calls.clear()
+    assert asyncio.run(mcp_server.swap_person("r1", 1, "face.png", True, accept_licenses=True)) == {"id": "w1"}
+    assert calls == [("POST", "/api/swaps/licenses"), ("UPLOAD", "face.png"), ("POST", "/api/swaps")]
+
+
+def _node_list(without: tuple[str, ...] = ()) -> dict:
+    """Every node of the swap graph, its loaders offering the graph's model files but `without`."""
+    info: dict = {n["class_type"]: {"input": {"required": {}}} for n in swaprun.sent_graph().values()}
+    for cls, field, name in model_files(swaprun.sent_graph()):
+        options = info[cls]["input"]["required"].setdefault(field, [[]])[0]
+        if name not in without:
+            options.append(name)
+    info["H3CharacterSwapExpandMask"]["output"] = ["MASK", "IMAGE"]  # the sockets of the mask export
+    info["MaskToImage"]["output"] = ["IMAGE"]
+    info["MaskToImage"]["input"]["required"]["mask"] = ["MASK"]
+    info["SaveImage"]["input"]["required"]["images"] = ["IMAGE"]
+    return info
+
+
+def test_readiness_names_the_model_files_comfyui_does_not_offer(seam, reel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    c, e, _ = seam
+    made, photo = _remake(c, reel), _photo(c, tmp_path)
+    lora = "h3_character_swap_v1.5.safetensors"
+    offers = {"info": _node_list((lora,))}
+    monkeypatch.setattr(model_status, "object_info", lambda _s, _b, refresh=False: offers["info"])
+    why = c.get("/api/swaps").json()["unavailable"]
+    assert lora in why and "Models panel" in why and "sam3.1" not in why
+    r = c.post("/api/swaps", json={"remake_id": made["id"], "shot": 1, "identity": photo, "consent": True})
+    assert r.status_code == 409 and lora in r.json()["detail"]
+    offers["info"] = _node_list()
+    assert c.get("/api/swaps").json()["unavailable"] is None
+    offers["info"] = {cls: {} for cls in _node_list()}  # no list to read: not checked, never missing
+    assert c.get("/api/swaps").json()["unavailable"] is None and model_status.swap_state(offers["info"])[0] == "not_checked"
