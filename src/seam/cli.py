@@ -267,7 +267,7 @@ def _swap(args: argparse.Namespace) -> int:
     if args.out.is_dir():
         raise SystemExit(f"-o is a folder; give a file name: {args.out}")
     try:
-        args.out.parent.mkdir(parents=True, exist_ok=True)  # found now, not after minutes of rendering
+        args.out.parent.mkdir(parents=True, exist_ok=True)  # found now, not after minutes of rendering
     except OSError as e:
         raise SystemExit(f"can't write to {args.out.parent}: {e}") from None
     with args.identity.open("rb") as fh:

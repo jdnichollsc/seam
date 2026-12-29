@@ -531,14 +531,16 @@ def test_handoffs_keeps_every_cut_find_gives() -> None:
 
 
 def test_the_still_is_the_shots_own_picture_not_a_flash_or_black() -> None:
-    """Found in review: the steadiest frame of a shot was the middle of a white flash, or the black it fades to."""
+    """Found in review: the still of a shot was the middle of a white flash, or the black it fades to."""
     pan = [_wide(i / 4) for i in range(96)]
     flash = [*pan[:30], *[np.full((36, 64), 250.0)] * 4, *pan[34:]]
     fade = [*pan[:60], *[pan[59] * t for t in np.linspace(1, 0, 12)], *[pan[0] * 0] * 24]
     for name, frames in {"flash": flash, "fade to black": fade}.items():
         clip = np.rint(np.stack(frames)).astype(np.uint8)
-        f = cuts.stillest(clip, 0, len(clip))
-        assert clip[f].std() > 20, (name, f)
+        for at in (2, 32, 70, 90):  # a moment in, inside the flash, late in the fade, in the black
+            f = cuts.own_frame(clip, 0, len(clip), at)
+            assert clip[f].std() > 20, (name, at, f)
+    assert cuts.own_frame(np.rint(np.stack(pan)).astype(np.uint8), 0, 96, 2) == 2  # nothing in the way: the moment asked for
 
 
 def test_a_cut_between_two_moving_shots_is_not_a_burst_of_light() -> None:
@@ -601,15 +603,15 @@ def test_the_still_is_not_taken_from_a_flash_that_keeps_some_of_the_picture() ->
     flash = cuts.flash_frames(24, 0.2)
     _, _, passing = cuts.handoffs(clip, 24, 0.2)
     skip = [(x.frame - 1, x.frame + flash + 1) for x in passing]
-    assert not 36 <= cuts.stillest(clip, 0, len(clip), skip) < 40
+    assert cuts.own_frame(clip, 0, len(clip), 37, skip) >= 40  # the first frame after it
 
 
 def test_the_still_of_a_short_shot_or_one_that_ends_in_black_shows_the_picture() -> None:
     """Found in review: a five-frame shot whose inside is a flash took the flash, and a shot that is mostly black after
     a fade took black, since the contrast bar was measured over black frames."""
     clip = np.rint(np.stack([_wide(i) for i in range(40)])).astype(np.uint8)
-    assert cuts.stillest(clip, 30, 35, [(31, 34)]) in (30, 34)
+    assert cuts.own_frame(clip, 30, 35, 32, [(31, 34)]) in (30, 34)
     pic = [_wide(i) for i in range(8)]
     fade = [pic[-1] * t for t in np.linspace(1, 0, 16)]
     clip = np.rint(np.stack(pic + fade + [pic[0] * 0] * 240)).astype(np.uint8)
-    assert clip[cuts.stillest(clip, 0, len(clip))].std() > 20
+    assert clip[cuts.own_frame(clip, 0, len(clip), 100)].std() > 20
