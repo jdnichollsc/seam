@@ -62,7 +62,7 @@ def test_the_swap_set_is_the_swap_graphs_files() -> None:
     assert {(f.folder, f.name) for f in s.files} >= {("vae", "minimax_h3_video_vae_fp16.safetensors")}
     assert {f.name for f in s.files} == {name for _node, _field, name in model_files(graph)} and len(s.files) == 7
     assert len(set(s.files) & set(downloads.SETS["orbit"].files)) == 3 and not s.default and not s.gated
-    assert [x.name for x in s.licenses] == ["MiniMax H3 Community License", "SAM License", "Apache 2.0"]
+    assert [x.name for x in s.licenses] == ["MiniMax H3 Community License", "SAM License", "MiniMax H3 Community License (Turbo LoRA)"]
 
 
 def test_only_hugging_face_urls_and_defaults() -> None:

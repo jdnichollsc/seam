@@ -68,15 +68,14 @@ GEMMA = License("Gemma Terms of Use", "https://ai.google.dev/gemma/terms")
 APACHE = License("Apache 2.0", "https://www.apache.org/licenses/LICENSE-2.0")
 MINIMAX = License("MiniMax H3 Community License", f"{HF}/Comfy-Org/MiniMax-H3", "read its terms before commercial use")
 
-# the person swap: MiniMax's own text (the grant is territorial, so it is the thing to read), SAM, and the Turbo LoRA
+# the person swap: MiniMax's own text (the grant is territorial, so it is the thing to read), SAM, and the Turbo LoRA's
 MINIMAX_SWAP = License("MiniMax H3 Community License", f"{HF}/MiniMaxAI/MiniMax-H3/blob/main/LICENSE",
                        "read it first: its grant excludes the US, EU, UK and South Korea, and restricts some uses")
 SAM = License("SAM License", f"{HF}/Comfy-Org/sam3.1/blob/main/LICENSE")
-# the revision whose model card says Apache-2.0; the same bytes on main are now labelled MiniMax H3
+# pinned so the download cannot change under Seam; the file is the one on main, under the MiniMax H3 license
 TURBO_REPO = f"{HF}/lightx2v/Minimax-h3-Turbo"
 TURBO_REV = "3ec17a324ced54151364f24f8b5fb6bf7e26414f"
-APACHE_TURBO = License("Apache 2.0", f"{TURBO_REPO}/blob/{TURBO_REV}/README.md",
-                       "the Turbo LoRA at the revision fetched; its repository now states the MiniMax H3 license")
+MINIMAX_TURBO = License("MiniMax H3 Community License (Turbo LoRA)", f"{TURBO_REPO}/blob/main/LICENSE")
 
 # shared by the orbit and the person swap
 H3_REF2VA = File("diffusion_models", f"{HF}/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors", 20970379616)
@@ -136,7 +135,7 @@ SETS: dict[str, ModelSet] = {s.id: s for s in (
         File("checkpoints", f"{HF}/Comfy-Org/sam3.1/resolve/main/checkpoints/sam3.1_multiplex_fp16.safetensors", 1745546848),
         File("loras", f"{HF}/akatz-ai/MiniMax-H3-Character-Swap-LoRA/resolve/main/h3_character_swap_v1.5.safetensors", 155110792),
         File("loras", f"{TURBO_REPO}/resolve/{TURBO_REV}/minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors", 1956193000),
-    ), (MINIMAX_SWAP, SAM, APACHE_TURBO)),
+    ), (MINIMAX_SWAP, SAM, MINIMAX_TURBO)),
 )}
 
 
