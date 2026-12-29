@@ -425,11 +425,13 @@ def handoffs(gray: np.ndarray, fps: float, shortest: float) -> tuple[list[Cut], 
     return found, spans(gray, fps, [c.frame for c in found], flash + 1), not_cuts
 
 
-def own_frame(gray: np.ndarray, start: int, end: int, at: int, skip: list[tuple[int, int]] | tuple[()] = ()) -> int:
+def own_frame(gray: np.ndarray, start: int, end: int, at: int, skip: list[tuple[int, int]] | tuple[()] = (),
+              ahead: int = 0) -> int:
     """The frame of `start`..`end` (excluded) to show a shot by: `at`, or the first frame after it (failing that,
     before it) outside `skip` (frame ranges, end excluded: the flashes and gradual changes found in the shot) with
-    at least half the contrast of the shot's sharpest frames. A flat frame (black, a white flash) is not the shot's
-    picture. The steadiest frame is not looked for: in a shot that moves it is a fade, a blend or a held leftover."""
+    at least half the contrast of the shot's sharpest frames and about the contrast of the `ahead` frames after it.
+    A flat frame (black, a white flash) is not the shot's picture, and one still gaining contrast is a fade in.
+    The steadiest frame is not looked for: in a shot that moves it is a fade, a blend or a held leftover."""
     if end - start < 1:
         return start
     at = min(max(at, start), end - 1)
@@ -438,7 +440,13 @@ def own_frame(gray: np.ndarray, start: int, end: int, at: int, skip: list[tuple[
     flat = float(np.percentile(shown, 90)) / 2 if shown.size else 0.0
     order = [*range(at, end), *range(at - 1, start - 1, -1)]
     free = [f for f in order if not any(a <= f < b for a, b in skip)] or order
-    return next((f for f in free if spread[f - start] >= flat), free[0])
+    full = [f for f in free if spread[f - start] >= flat]
+
+    def risen(f: int) -> bool:  # half the contrast is the middle of a fade in: wait until it stops rising
+        after = spread[f - start + 1:f - start + 1 + ahead]
+        return not after.size or spread[f - start] >= 0.95 * float(np.median(after))
+
+    return next((f for f in full if risen(f)), (full or free)[0])
 
 
 def nearest_rate(fps: float) -> str:
