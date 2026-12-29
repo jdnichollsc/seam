@@ -103,6 +103,30 @@ def test_the_still_of_a_moving_shot_is_not_in_a_fade_a_dissolve_or_leftover_fram
     assert 2.0 <= stills["tail"][-1] < 5.0, stills
 
 
+def test_the_still_of_a_shot_that_fades_in_is_past_the_fade(tmp_path: Path) -> None:
+    """Found in review: the first frame with half the contrast of a shot that fades in is the middle of the fade."""
+    try:
+        media._ensure_ffmpeg()
+    except RuntimeError:
+        pytest.skip("ffmpeg not installed")
+    size = "s=640x360:r=24"
+    graphs = {
+        # fades in from black over 1 s and scrolls for 5 s; a cut
+        "black": f"smptebars={size}:d=5,scroll=horizontal=0.01,fade=t=in:st=0:d=1[a];rgbtestsrc={size}:d=2[b];[a][b]concat=n=2:v=1:a=0",
+        # a cut at 2 s, then a scrolling shot that fades in from white over 0.6 s
+        "white": f"rgbtestsrc={size}:d=2[a];smptebars={size}:d=4,scroll=horizontal=0.01,fade=t=in:st=0:d=0.6:color=white[b];"
+                 "[a][b]concat=n=2:v=1:a=0",
+    }
+    stills = {}
+    for name, graph in graphs.items():
+        video = tmp_path / f"{name}.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-filter_complex", graph, "-c:v", "libx264", "-crf", "18",
+                        "-pix_fmt", "yuv420p", str(video)], check=True)
+        stills[name] = [s["still"] for s in remake.analyze(video)["shots"]]
+    assert 0.9 <= stills["black"][0] < 5.0, stills  # nine tenths of the way through the fade, or later
+    assert 2.54 <= stills["white"][-1] < 6.0, stills
+
+
 def test_draft_is_a_sequence_the_engine_accepts(tmp_path: Path) -> None:
     video = _video(tmp_path / "ref.mp4", [2.0, 12.0, 0.25, 3.0])
     shots = remake.analyze(video)["shots"]
