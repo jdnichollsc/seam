@@ -615,3 +615,13 @@ def test_the_still_of_a_short_shot_or_one_that_ends_in_black_shows_the_picture()
     fade = [pic[-1] * t for t in np.linspace(1, 0, 16)]
     clip = np.rint(np.stack(pic + fade + [pic[0] * 0] * 240)).astype(np.uint8)
     assert clip[cuts.own_frame(clip, 0, len(clip), 100)].std() > 20
+
+
+def test_the_still_of_a_shot_that_fades_in_waits_for_the_fade() -> None:
+    """Found in review: half the contrast is the middle of a fade in, from black or from white."""
+    picture = np.random.default_rng(0).integers(0, 256, (36, 64)).astype(float)
+    for base in (0.0, 255.0):
+        clip = np.rint(np.stack([base + (picture - base) * min(f / 48, 1) for f in range(120)])).astype(np.uint8)
+        assert cuts.own_frame(clip, 0, 120, 2, (), 24) >= 44  # nine tenths of a 2 s fade at 24 fps
+    steady = np.stack([picture.astype(np.uint8)] * 60)
+    assert cuts.own_frame(steady, 0, 60, 2, (), 24) == 2  # nothing rises: the moment asked for

@@ -69,7 +69,7 @@ def analyze(video: Path, work: Path | None = None) -> dict[str, Any]:
     handoffs = [{"start": round(g.start / fps, 3), "end": round(g.end / fps, 3), "start_frame": g.start,
                  "end_frame": g.end, "kind": g.kind} for g in gradual]
     shots = [{"start": round(a, 3), "end": round(b, 3), "start_frame": fa, "end_frame": fb,
-              "still": round(cuts.own_frame(frames.gray, fa, fb, fa + min(round(INTO * fps), (fb - fa) // 2), skip) / fps, 3)} for a, b, fa, fb in parts]
+              "still": round(cuts.own_frame(frames.gray, fa, fb, fa + min(round(INTO * fps), (fb - fa) // 2), skip, round(fps)) / fps, 3)} for a, b, fa, fb in parts]
     return {"source": {"duration": round(info.duration, 3), "fps": round(fps, 3), "width": info.width,
                        "height": info.height, "has_audio": info.has_audio}, "shots": shots, "handoffs": handoffs,
             "cuts": [c.frame for c in found],
