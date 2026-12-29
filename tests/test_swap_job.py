@@ -754,7 +754,7 @@ def test_the_first_swap_needs_the_licenses_accepted(seam, reel: Path, tmp_path: 
     (e.settings.data_dir / "licenses.json").unlink()  # the weights came another way
     offered = c.get("/api/swaps").json()["licenses"]
     assert offered["accepted"] is False
-    assert [x["name"] for x in offered["items"]] == ["MiniMax H3 Community License", "SAM License", "Apache 2.0"]
+    assert [x["name"] for x in offered["items"]] == ["MiniMax H3 Community License", "SAM License", "MiniMax H3 Community License (Turbo LoRA)"]
     assert all(x["url"].startswith("https://huggingface.co/") and "note" in x for x in offered["items"])
     body = {"remake_id": made["id"], "shot": 1, "identity": photo, "consent": True}
     r = c.post("/api/swaps", json=body)
