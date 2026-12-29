@@ -68,6 +68,17 @@ def main(argv: list[str] | None = None) -> int:
     rm.add_argument("video", type=Path, help="mp4, mov or webm, up to 3 minutes; yours, or one you may reuse")
     rm.add_argument("--footage", action="store_true", help="use the video's own footage as the shots (default: one still per shot, to re-create)")
     rm.add_argument("--max-beats", type=int, default=8, help="most shots in the draft, 2-8")
+    sw = sub.add_parser("swap", help="replace the person in one shot of a video, on your own ComfyUI (talks to a running `seam serve`)")
+    sw.add_argument("remake", help="the id `seam remake VIDEO --footage` printed")
+    sw.add_argument("identity", type=Path, help="a photo of the new person")
+    sw.add_argument("--shot", type=int, required=True, help="which shot, from 1 (see `shots` in the remake)")
+    sw.add_argument("--consent", action="store_true", help="you have the consent of the person in the photo (required)")
+    sw.add_argument("--point", metavar="X,Y", help="the person to replace, in the video's pixels on the shot's first frame (default: the largest)")
+    sw.add_argument("--one-person", action="store_true", help="only one person in this shot: find them again where tracking loses them")
+    sw.add_argument("--prompt", default="", help="the new person's look, in words")
+    sw.add_argument("--quality", choices=["480", "768"], default="768")
+    sw.add_argument("--seed", type=int)
+    sw.add_argument("-o", "--out", type=Path, default=Path("seam_swap.mp4"))
     sub.add_parser("models", help="the models a transition can pick, and which can render on the current backend")
     sub.add_parser("mcp", help="run the MCP server (stdio) — talks to a running `seam serve`")
     bk = sub.add_parser("backend", help="where takes render: this machine or Comfy Cloud")
@@ -98,6 +109,8 @@ def main(argv: list[str] | None = None) -> int:
         return _sequence(args)
     if args.cmd == "remake":
         return _remake(args)
+    if args.cmd == "swap":
+        return _swap(args)
 
     from .config import get_settings
     from .presets import load_presets
@@ -211,6 +224,56 @@ def _remake(args: argparse.Namespace) -> int:
             why = r.text[:300]
         raise SystemExit(f"{r.status_code}: {why}")
     print(json.dumps(r.json(), indent=2))
+    return 0
+
+
+def _swap(args: argparse.Namespace) -> int:
+    import os
+
+    import httpx
+
+    from .backend import is_loopback
+
+    if not args.consent:
+        raise SystemExit("add --consent to confirm that you have the consent of the person in the photo")
+    if not args.identity.is_file():
+        raise SystemExit(f"file not found: {args.identity}")
+    try:
+        point = [float(v) for v in args.point.split(",")] if args.point else None
+    except ValueError:
+        point = []
+    if point is not None and len(point) != 2:
+        raise SystemExit("--point is X,Y, for example 360,540")
+    base = os.environ.get("SEAM_URL", "http://127.0.0.1:7860").rstrip("/")
+    http = httpx.Client(base_url=base, timeout=120, trust_env=not is_loopback(base))  # the photo skips any HTTP_PROXY
+
+    def call(method: str, path: str, **kw):
+        try:
+            r = http.request(method, path, **kw)
+        except httpx.ConnectError:
+            raise SystemExit(f"Seam server not reachable at {base}: start it with `seam serve`.") from None
+        if r.status_code >= 400:
+            raise SystemExit(f"{r.status_code}: {r.json().get('detail', r.text) if r.content else ''}")
+        return r.json()
+
+    with args.identity.open("rb") as fh:
+        photo = call("POST", "/api/uploads", files={"file": (args.identity.name, fh, "image/png")})
+    try:
+        item = call("POST", "/api/swaps", json={"remake_id": args.remake, "shot": args.shot, "identity": photo["id"],
+                                                "consent": True, "point": point, "recover": args.one_person,
+                                                "prompt": args.prompt, "tier": args.quality, "seed": args.seed})
+    except SystemExit:  # refused: the photo does not stay behind
+        http.delete(f"/api/uploads/{photo['id']}")
+        raise
+    print(f"swap {item['id']} queued (shot {args.shot}; minutes on the GPU)", flush=True)
+    while item["status"] in ("queued", "running"):
+        time.sleep(3)
+        item = call("GET", f"/api/swaps/{item['id']}")
+    if item["status"] != "succeeded":
+        print(f"{item['status']}: {item.get('error')}", file=sys.stderr)
+        return 1
+    args.out.write_bytes(http.get(item["url"]).content)
+    print(json.dumps({"out": str(args.out), "id": item["id"], "seed": item["seed"], "notes": item["notes"]}, indent=1))
     return 0
 
 

@@ -8,10 +8,12 @@ from __future__ import annotations
 import json
 import os
 import threading
+import urllib.request
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+import httpx
 from comfy_sdk import Comfy
 
 from .config import Settings
@@ -50,8 +52,27 @@ def _write(settings: Settings, data: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+def is_loopback(url: str) -> bool:
+    return (urlsplit(url).hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
+
+
 def is_cloud_url(url: str) -> bool:
     return (urlsplit(url).hostname or "").lower() == urlsplit(CLOUD_URL).hostname
+
+
+def direct(url: str) -> bool:
+    """Is this a place a photo of a person may go: this computer, or with SEAM_ALLOW_REMOTE_SWAP=1 any machine but
+    Comfy Cloud. What is sent there takes no HTTP_PROXY and follows no redirect."""
+    return is_loopback(url) or (os.environ.get("SEAM_ALLOW_REMOTE_SWAP") == "1" and not is_cloud_url(url))
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None  # the 3xx then raises HTTPError: no answer
+
+
+# the urllib reads of a `direct` address
+direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
 
 def current(settings: Settings) -> tuple[str, str]:
@@ -116,9 +137,12 @@ def make_client(settings: Settings, backend: str) -> Comfy:
         if key is None:
             raise ValueError("Comfy Cloud needs an API key: add one in Seam, or run `seam backend --set-key`")
         return _build(CLOUD_URL, key, timeout=120.0)
-    host = (urlsplit(settings.comfy_base_url).hostname or "").lower()
-    hide_key = host in ("127.0.0.1", "localhost", "::1")
-    return _build(settings.comfy_base_url, None, timeout=30.0, hide_key=hide_key)
+    here = is_loopback(settings.comfy_base_url)
+    client = _build(settings.comfy_base_url, None, timeout=30.0, hide_key=here)
+    if direct(settings.comfy_base_url):  # what goes there stays there: no HTTP_PROXY in between, no redirect elsewhere
+        client._low._client.close()
+        client._low._client = httpx.Client(timeout=30.0, trust_env=False, follow_redirects=False)
+    return client
 
 
 def _build(url: str, key: str | None, timeout: float, hide_key: bool = False) -> Comfy:

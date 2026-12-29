@@ -9,7 +9,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from . import cuts, media
+from . import cuts, media, swapframes
 
 MAX_SECONDS = 180.0
 MAX_BYTES = 200 * 1024 * 1024
@@ -25,14 +25,16 @@ VFR = ("this video has a variable frame rate; convert it to a constant rate firs
 
 
 def analyze(video: Path, work: Path | None = None) -> dict[str, Any]:
-    """`{source, shots, handoffs}`: the video's size and length; its shots in order (a shot runs from one cut to
+    """`{source, shots, handoffs, cuts}`: the video's size and length; its shots in order (a shot runs from one cut to
     the next) as `{start, end}` seconds with the frames they cover (`start_frame` included, `end_frame` excluded)
     and `still`, a moment that shows the shot's own picture (a tenth of a second in, or the first one after that
     outside a flash or a gradual change found in it); and the gradual hand-offs found inside the shots (a
     dissolve, a whip, smoke) as `{start, end, start_frame, end_frame, kind}`. Those are told, not acted on: the
-    detector takes some camera moves for one, so a shot is never split at one. A variable-rate video is analysed
-    as a constant-rate copy made in `work` (then `video` names the copy and `notes` says so); without `work` it is
-    refused."""
+    detector takes some camera moves for one, so a shot is never split at one. `cuts` is the first frame after every
+    cut, those too close together to end a shot included. A variable-rate video is analysed
+    as a constant-rate copy made in `work` (then `video` names the copy, `notes` says so and `variable` is True);
+    without `work` it is refused. `variable` is also True, with no copy, when the video is steady enough to remake
+    but a frame sits too far off its time for a person to be swapped in it."""
     info = media.probe(video)
     if info.duration > MAX_SECONDS + 0.05:
         raise ValueError(f"a reference video is up to {MAX_SECONDS / 60:g} minutes (this one is {info.duration:.0f} s)")
@@ -47,7 +49,7 @@ def analyze(video: Path, work: Path | None = None) -> dict[str, Any]:
         out = analyze(copy)
         why = "has a variable frame rate" if rate is False else "has frame times that could not be read"
         note = f"the video {why}; it was read as a constant {out['source']['fps']:g} fps copy"
-        return {**out, "video": str(copy), "notes": [note, *out.get("notes", [])]}
+        return {**out, "video": str(copy), "variable": rate is False, "notes": [note, *out.get("notes", [])]}
     found, gradual, passing = cuts.handoffs(frames.gray, frames.fps, SHORTEST)
     flash = cuts.flash_frames(frames.fps, SHORTEST)
     # no still from inside a flash or a gradual change of picture
@@ -69,7 +71,12 @@ def analyze(video: Path, work: Path | None = None) -> dict[str, Any]:
     shots = [{"start": round(a, 3), "end": round(b, 3), "start_frame": fa, "end_frame": fb,
               "still": round(cuts.own_frame(frames.gray, fa, fb, fa + min(round(INTO * fps), (fb - fa) // 2), skip, round(fps)) / fps, 3)} for a, b, fa, fb in parts]
     return {"source": {"duration": round(info.duration, 3), "fps": round(fps, 3), "width": info.width,
-                       "height": info.height, "has_audio": info.has_audio}, "shots": shots, "handoffs": handoffs}
+                       "height": info.height, "has_audio": info.has_audio}, "shots": shots, "handoffs": handoffs,
+            "cuts": [c.frame for c in found],
+            # a swap puts frames back one for one, so it takes the stricter check
+            **({"variable": True} if swapframes.constant_rate(
+                swapframes.Clock(times=frames.times, tick=frames.tick, rate=frames.fps, average=info.average)) is False
+               else {})}
 
 
 def beats(shots: list[dict[str, float]], most: int = MAX_BEATS, longest: float | None = None) -> list[dict[str, float]]:

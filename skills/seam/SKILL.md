@@ -82,6 +82,11 @@ separate transitions: shot 1 → shot 2 → … with one transition at each hand
    line in `notes` say where and how long: a hint, sometimes a camera move, never a split. Flashes and camera
    moves are not cuts; a variable-rate video is read as a constant-rate copy. Music, voices and real people's
    faces are not copied.
+   The same shot with **another person**? `analyze_video(path, footage=True)`, then `swap_person(remake_id, shot,
+   photo, consent, …)` for each entry of `source_shots` with `swappable: true`, and `get_swap` until it finishes; its
+   `file` takes that shot's place in `create_sequence`. A shot must be 1-10 s with no cut or gradual change inside
+   (`why` says so). Ask the user whether the person in the photo agreed, and pass `consent=True` only on their yes.
+   Local GPU only, minutes per shot. Tell the user every line of `notes`.
 4. Judge **each segment** with `preview_job(take id)` exactly like a single transition (row 2, the middle), then the
    whole arc with `preview_sequence` (hand-offs: does each take land on the shot the next one leaves from?).
 5. Re-roll only the segment that fails with `refine_segment(sequence_id, segment, …)` — the other takes are reused

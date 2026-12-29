@@ -36,22 +36,35 @@ class VideoInfo:
     duration: float
     has_audio: bool
     lead: float = 0.0  # seconds the first picture comes after the file's start (an audio lead, AAC priming)
+    average: float = 0.0  # avg_frame_rate (frames over the stream's length), 0 when the file does not say
 
 
 def probe(path: Path) -> VideoInfo:
     _ensure_ffmpeg()
     out = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
-                          "stream=codec_type,width,height,r_frame_rate,nb_frames,duration,start_time:format=duration,start_time",
+                          "stream=codec_type,width,height,r_frame_rate,avg_frame_rate,nb_frames,duration,start_time"
+                          ":stream_side_data=rotation"
+                          ":format=duration,start_time",
                           "-of", "json", str(path)], capture_output=True, text=True, check=True, timeout=60).stdout
     d = json.loads(out)
     v = next(s for s in d["streams"] if s["codec_type"] == "video")
     num, den = v["r_frame_rate"].split("/")
     # the picture's own length: a container can run longer than its video (audio tail), and Seam cuts on pictures
     duration = float(v.get("duration") or d["format"]["duration"])
-    return VideoInfo(width=v["width"], height=v["height"], fps=float(num) / float(den),
+    # a phone stores a portrait video lying down with a rotation tag; ffmpeg turns it upright, so that is its size
+    turned = any(round(_seconds(s.get("rotation"))) % 180 == 90 for s in v.get("side_data_list", ()))
+    width, height = (v["height"], v["width"]) if turned else (v["width"], v["height"])
+    return VideoInfo(width=width, height=height, fps=float(num) / float(den),
                      frames=int(v.get("nb_frames", 0) or 0), duration=duration,
                      has_audio=any(s["codec_type"] == "audio" for s in d["streams"]),
-                     lead=max(0.0, _seconds(v.get("start_time")) - _seconds(d["format"].get("start_time"))))
+                     lead=max(0.0, _seconds(v.get("start_time")) - _seconds(d["format"].get("start_time"))),
+                     average=_rate(v.get("avg_frame_rate")))
+
+
+def _rate(value: object) -> float:
+    """A rate as ffprobe writes it ("30000/1001") as a number; 0 when it is missing or "0/0"."""
+    num, _, den = str(value or "").partition("/")
+    return _seconds(num) / _seconds(den or 1) if _seconds(den or 1) else 0.0
 
 
 def _seconds(value: object) -> float:
