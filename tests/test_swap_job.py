@@ -376,6 +376,17 @@ def test_a_swapped_clip_that_is_open_waits_for_the_next_purge(seam, reel: Path, 
     assert not any(p.exists() for p in mine)
 
 
+def test_a_marked_clip_waiting_in_a_form_survives_the_trash(seam):
+    """Found in review: a take made from a swapped clip, used as a shot, is a marked copy no record names until the
+    sequence is made. Reading the trash deleted it."""
+    c, e, _ = seam
+    clip = e.settings.uploads_dir / "0123456789abcdef.mp4"
+    clip.write_bytes(b"clip")
+    e.mark_ai_edited(clip.name)
+    assert c.get("/api/trash").status_code == 200 and c.delete("/api/trash").status_code == 200
+    assert clip.is_file() and clip.with_suffix(".swapped").is_file()
+
+
 def test_a_copy_no_sequence_uses_goes_with_the_remake(seam, reel: Path, tmp_path: Path):
     c, e, _ = seam
     made = _remake(c, reel)

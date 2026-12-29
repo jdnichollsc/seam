@@ -111,6 +111,7 @@ class Engine:
         self._rough_lock = threading.Lock()
         self._seq_lock = threading.Lock()  # sequence pointer swaps vs the worker's reconcile
         self._writing: set[str] = set()  # worker: the take or join whose files are being written, even if cancelled
+        self._held: set[str] = set()  # uploads a purge could not delete: open elsewhere
         self._submit_lock = threading.Lock()  # cancel vs submit: a cancelled take never reaches the GPU
         self._worker = threading.Thread(target=self._run, daemon=True, name="seam-engine")
 
@@ -872,9 +873,7 @@ class Engine:
                 if job.extra.get("sequence_id") in gone:
                     self.store.update(job.id, extra={k: v for k, v in job.extra.items()
                                                      if k not in ("sequence_id", "segment")})
-            for marker in self.settings.uploads_dir.glob("*.swapped"):  # and any an earlier purge could not delete
-                freed.add(marker.with_suffix(".mp4").name)
-            self._free(freed)
+            self._free(freed | self._held)  # and what an earlier purge found open
         return {"removed": removed, "kept": kept}
 
     # -- shots ----------------------------------------------------------------------------------
@@ -1358,13 +1357,15 @@ class Engine:
                 path.with_suffix(".swapped").unlink(missing_ok=True)
 
     def _free(self, names: Iterable[str]) -> None:
-        """With `_seq_lock` held: `_forget_upload` each. One that is open elsewhere (Windows) stays for the next purge,
-        which finds a swapped clip again by its marker."""
+        """With `_seq_lock` held: `_forget_upload` each. One that is open elsewhere (Windows) is tried again by the
+        next purge, until Seam restarts. Only what a record has let go of is ever looked at: a marked clip no record
+        names yet is waiting in a form."""
         for name in names:
             try:
                 self._forget_upload(name)
+                self._held.discard(name)
             except OSError:
-                continue
+                self._held.add(name)
 
     def used_swap(self, swap_id: str, names: list[str]) -> None:
         """A swap's video was copied into the uploads: `names` are the clip, then its first and last frames."""
