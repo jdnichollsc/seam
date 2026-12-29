@@ -20,7 +20,7 @@ that stands alone. Seam's own rules for what comes and goes around a cut:
   (a white frame between two shots starts the new one).
 
 Beyond the cuts: `spans` finds where a shot seems to change picture gradually (a dissolve, a whip, smoke): hints
-only, since it takes some camera moves for one; `stillest` picks the frame that best shows a shot's own picture.
+only, since it takes some camera moves for one; `own_frame` keeps a shot's still out of the flashes and gradual changes found in it.
 
 Known limits: cuts less than a flash apart are one cut, a chain of them (or of jumps that stand out like cuts)
 one event, and so are the cuts under a strobe that runs across several shots; a loop between two pictures is a
@@ -425,22 +425,20 @@ def handoffs(gray: np.ndarray, fps: float, shortest: float) -> tuple[list[Cut], 
     return found, spans(gray, fps, [c.frame for c in found], flash + 1), not_cuts
 
 
-def stillest(gray: np.ndarray, start: int, end: int, skip: list[tuple[int, int]] | tuple[()] = ()) -> int:
-    """The frame of `start`..`end` (excluded) that changes least from the one before it and the one after, among
-    those outside `skip` (frame ranges, end excluded: the flashes and gradual changes found in it) with at least half
-    the contrast of the shot's sharpest frames. A flat frame (black at the end of a fade, a white flash, the bare
-    background an object has left) changes least of all, and is not the shot's picture."""
-    if end - start < 3:
+def own_frame(gray: np.ndarray, start: int, end: int, at: int, skip: list[tuple[int, int]] | tuple[()] = ()) -> int:
+    """The frame of `start`..`end` (excluded) to show a shot by: `at`, or the first frame after it (failing that,
+    before it) outside `skip` (frame ranges, end excluded: the flashes and gradual changes found in the shot) with
+    at least half the contrast of the shot's sharpest frames. A flat frame (black, a white flash) is not the shot's
+    picture. The steadiest frame is not looked for: in a shot that moves it is a fade, a blend or a held leftover."""
+    if end - start < 1:
         return start
-    n = end - start
+    at = min(max(at, start), end - 1)
     spread = np.array([gray[f].std() for f in range(start, end)])
-    d = [_diff(gray[f - 1], gray[f]) for f in range(start + 1, end)]  # d[j]: the change into frame start + 1 + j
     shown = spread[spread > 1]  # frames that show a picture at all: a long black tail must not lower the bar
     flat = float(np.percentile(shown, 90)) / 2 if shown.size else 0.0
-    free = [j for j in range(n) if not any(a <= start + j < b for a, b in skip)] or list(range(n))
-    own = [j for j in free if spread[j] >= flat] or free
-    inner = [j for j in own if 0 < j < n - 1] or own  # a frame with a neighbour on each side, when there is one
-    return start + min(inner, key=lambda j: d[max(j - 1, 0)] + d[min(j, n - 2)])
+    order = [*range(at, end), *range(at - 1, start - 1, -1)]
+    free = [f for f in order if not any(a <= f < b for a, b in skip)] or order
+    return next((f for f in free if spread[f - start] >= flat), free[0])
 
 
 def nearest_rate(fps: float) -> str:
