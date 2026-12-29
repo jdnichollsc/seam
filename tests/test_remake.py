@@ -74,6 +74,35 @@ def test_a_dissolve_is_told_and_does_not_split_its_shot(tmp_path: Path) -> None:
         remake.draft(video, alone["shots"], tmp_path / "none", handoffs=found["handoffs"])
 
 
+def test_the_still_of_a_moving_shot_is_not_in_a_fade_a_dissolve_or_leftover_frames(tmp_path: Path) -> None:
+    """Found in review: the steadiest frame of a shot that keeps moving was the middle of a fade or of a dissolve the
+    detector does not find, or one of a few frames of the next shot left at the end of the file."""
+    try:
+        media._ensure_ffmpeg()
+    except RuntimeError:
+        pytest.skip("ffmpeg not installed")
+    size = "s=640x360:r=24"
+    graphs = {
+        # scrolls for 5 s and fades to black from 3 s; a cut
+        "fade": f"testsrc2={size}:d=5,scroll=horizontal=0.01,fade=t=out:st=3:d=2[a];rgbtestsrc={size}:d=2[b];[a][b]concat=n=2:v=1:a=0",
+        # two scrolling pictures dissolve from 3 s to 4 s; a cut at 7 s
+        "dissolve": f"smptebars={size}:d=4,scroll=horizontal=0.03[a];mandelbrot={size},trim=duration=4,scroll=horizontal=0.03[b];"
+                    f"[a][b]xfade=transition=fade:duration=1:offset=3,settb=1/24[x];rgbtestsrc={size}:d=2,settb=1/24[y];"
+                    "[x][y]concat=n=2:v=1:a=0",
+        # a cut at 2 s, a scrolling shot to 5 s, then four frames of another picture
+        "tail": f"rgbtestsrc={size}:d=2[a];smptebars={size}:d=3,scroll=horizontal=0.01[b];"
+                f"color=c=navy:{size}:d=0.1666,drawbox=x=200:y=100:w=200:h=150:color=orange:t=fill[c];[a][b][c]concat=n=3:v=1:a=0",
+    }
+    stills = {}
+    for name, graph in graphs.items():
+        video = tmp_path / f"{name}.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-filter_complex", graph, "-c:v", "libx264", "-crf", "18",
+                        "-pix_fmt", "yuv420p", str(video)], check=True)
+        stills[name] = [s["still"] for s in remake.analyze(video)["shots"]]
+    assert stills["fade"][0] < 3.0 and stills["dissolve"][0] < 3.0, stills
+    assert 2.0 <= stills["tail"][-1] < 5.0, stills
+
+
 def test_draft_is_a_sequence_the_engine_accepts(tmp_path: Path) -> None:
     video = _video(tmp_path / "ref.mp4", [2.0, 12.0, 0.25, 3.0])
     shots = remake.analyze(video)["shots"]
