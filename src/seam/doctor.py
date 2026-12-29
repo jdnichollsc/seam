@@ -107,7 +107,7 @@ def _check_swap(s) -> None:
         print(f"  info swap: {why}")
     info: dict = {}
     for cls in sorted({n["class_type"] for n in swaprun.sent_graph().values()}):
-        found = _get(f"{comfyui}/object_info/{cls}")
+        found = _get(f"{comfyui}/object_info/{urllib.parse.quote(cls)}")  # a class name can hold a space
         if found is None:
             print(f"  info swap: nodes and model files not checked (no answer from {comfyui})")
             break
