@@ -27,7 +27,8 @@ VFR = ("this video has a variable frame rate; convert it to a constant rate firs
 def analyze(video: Path, work: Path | None = None) -> dict[str, Any]:
     """`{source, shots, handoffs, cuts}`: the video's size and length; its shots in order (a shot runs from one cut to
     the next) as `{start, end}` seconds with the frames they cover (`start_frame` included, `end_frame` excluded)
-    and `still`, the moment the shot's picture is steadiest; and the gradual hand-offs found inside the shots (a
+    and `still`, a moment that shows the shot's own picture (a tenth of a second in, or the first one after that
+    outside a flash or a gradual change found in it); and the gradual hand-offs found inside the shots (a
     dissolve, a whip, smoke) as `{start, end, start_frame, end_frame, kind}`. Those are told, not acted on: the
     detector takes some camera moves for one, so a shot is never split at one. `cuts` is the first frame after every
     cut, those too close together to end a shot included. A variable-rate video is analysed
@@ -68,7 +69,7 @@ def analyze(video: Path, work: Path | None = None) -> dict[str, Any]:
     handoffs = [{"start": round(g.start / fps, 3), "end": round(g.end / fps, 3), "start_frame": g.start,
                  "end_frame": g.end, "kind": g.kind} for g in gradual]
     shots = [{"start": round(a, 3), "end": round(b, 3), "start_frame": fa, "end_frame": fb,
-              "still": round(cuts.stillest(frames.gray, fa, fb, skip) / fps, 3)} for a, b, fa, fb in parts]
+              "still": round(cuts.own_frame(frames.gray, fa, fb, fa + min(round(INTO * fps), (fb - fa) // 2), skip) / fps, 3)} for a, b, fa, fb in parts]
     return {"source": {"duration": round(info.duration, 3), "fps": round(fps, 3), "width": info.width,
                        "height": info.height, "has_audio": info.has_audio}, "shots": shots, "handoffs": handoffs,
             "cuts": [c.frame for c in found],
@@ -165,7 +166,7 @@ def draft(video: Path, shots: list[dict[str, float]], work: Path, footage: bool 
             notes.append(f"shot {i + 1} is under {CLIP[0]:g} s: it is an image, shown for {hold:g} s")
         elif abs(hold - seconds) > 0.01:
             notes.append(f"shot {i + 1} lasts {seconds:.1f} s in the video; an image shows for {hold:g} s")
-        # the shot's steadiest moment; failing that a moment into the beat, not its first frame (a flash, a blend's tail)
+        # the shot's own still; failing that a moment into the beat, not its first frame (a flash, a blend's tail)
         at = b.get("still", b["start"] + min(INTO, seconds / 2))
         out.append({**beat, "image": str(_frame(video, at, work / f"beat{i + 1}.png", info.lead)), "hold": round(hold, 2)})
     for h in handoffs:
